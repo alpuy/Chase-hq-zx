@@ -101,7 +101,7 @@ midiendo con un simulador qué memoria escribe cada una:
 - **`move_hero_car`** se ejecuta una vez por tick, pero su cambio en
   `road_pos` (giro y empuje de las curvas) se reparte en los 5 frames. Al
   llegar el siguiente tick la posición es exactamente la original.
-- Las variables nuevas ocupan $7F8D-$7FDB, dentro de 115 bytes que el
+- Las variables nuevas ocupan $7F8D-$7FE4, dentro de 115 bytes que el
   desensamblado marca como no usados y que el juego no toca en una sesión
   completa registrada.
 
@@ -166,22 +166,45 @@ midiendo con un simulador qué memoria escribe cada una:
     queda ninguna diferencia.
   - La detección de choques sigue usando las posiciones originales del juego,
     porque se interpola después de ella.
-  - Si en ese frame ha sonado un efecto de *beeper* a 3,5 MHz, se salta la
-    pasada para no pasarse de tiempo, y se reutilizan las posiciones del frame
-    anterior, desplazadas si la carretera ha avanzado una o dos casillas.
-- **Sonido.** `drive_sfx` ahora va a 28 MHz y solo sus efectos de *beeper*
-  (derrape, golpes, "bip", el salto de $8937) bajan a 3,5 MHz (`sfx_slow`).
-  El motor y la sirena son del chip AY y no dependen de la CPU.
+  - Si no hubiera posiciones de referencia de este frame, se reutilizan las
+    del anterior, desplazadas si la carretera ha avanzado una o dos casillas.
+- **Todo a 28 MHz, sin excepciones.**
+  - Los 9 efectos de *beeper* (choques, golpes, derrape, "tit", "bip",
+    "bow") bloqueaban la CPU entre 16 y 102 ms, porque el sonido lo genera la
+    propia CPU. Ahora suenan en el segundo AY de la Next (TurboSound, que se
+    activa en el arranque con NextReg 8 bit 1). El salto de $8937 lleva a
+    `sfx_ay`, que programa ruido o tono con barrido de periodo y caída de
+    volumen; `ay2_tick` los actualiza cada frame sin coste de CPU.
+  - Las duraciones siguen las medidas de los originales en el simulador.
+    **El timbre es una aproximación con el AY**, no idéntico al del
+    *beeper*.
+  - Las voces se reproducen a 28 MHz: el retardo por muestra de
+    `play_speech_128k` (fuente $F38E, reubicada en $8182) pasa de 19 a 256
+    iteraciones. Con la cuenta de ciclos, la frecuencia de muestreo queda un
+    ~1 % por encima de la original. Hay que confirmarlo en una Next real,
+    porque a 28 MHz puede haber ciclos de espera de memoria.
 - **Además**, `tools/next/fix_perspective.py` reajusta esas tablas
   ejecutando el código del juego sobre una recta llana en las 8 variantes:
   34 de 352 bytes, ±3 como mucho. Esto reduce el temblor de los propios
   bordes de la carretera.
+- **Desplazamientos laterales del tick.** Además de lo que mueve
+  `move_hero_car`, `animate_hero_car` también desplaza el coche de lado en el
+  frame de tick (derrapes, choques), hasta ~20 unidades de golpe. Ese cambio
+  también se reparte ahora en los 5 frames.
+- **Histéresis de 1 px.** Cuando el movimiento real de un objeto es casi nulo
+  (en una curva, el objeto se aleja del centro mientras la carretera se
+  desplaza en sentido contrario), el redondeo lo hacía alternar entre dos
+  píxeles. Ahora un paso de exactamente 1 px contra la dirección anterior no
+  se dibuja; uno mayor o en el mismo sentido, sí. El estado se guarda por
+  casilla física de carretera en la página auxiliar y solo afecta a lo que se
+  dibuja.
 - **Resultado medido** (600 frames con curvas y giros): los cambios de sentido
-  de la X de los objetos bajan de 188 a 21 (−89 %), y los saltos de 2 px o más
-  de 293 a 122; los que quedan son sobre todo crecimiento real al acercarse y
-  cambios de sprite. Lo que queda ocurre girando, en frames en los que sonó un
-  efecto de *beeper*. Todos los pasos duran 1 frame. La partida sigue siendo
-  idéntica a la versión de 10 fps hasta el primer choque.
+  de la X de los objetos bajan de 188 a 2. Esos 2 son giros reales de 2 px
+  (la curva arrastra un objeto que se alejaba hacia el otro lado). Trabajo por
+  frame: media 0,76, máximo 0,87; ningún frame se pasa y no se ejecuta nada a
+  3,5 MHz. La partida coincide con la versión de 10 fps con el mismo sonido
+  hasta el primer choque. Al no bloquearse ya con los efectos de sonido, se
+  separa antes de la referencia antigua de 10 fps, que sí se bloqueaba.
 
 ```bash
 python3 tools/next/fix_perspective.py                # -> work/next/persp_fix.bin (opcional)

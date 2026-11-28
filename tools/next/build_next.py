@@ -35,7 +35,7 @@ JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
       'ldtramp': 0x010C, 'speechwrap': 0x010F, 'rm_speed': 0x0112,
       'hz_step': 0x0115, 'hh_gate': 0x0118, 'ahc_wrap': 0x011B,
       'mhc_wrap': 0x011E, 'shw': 0x0121, 'hx_tick': 0x0124, 'hz_src': 0x0127,
-      'bh_wrap': 0x012A, 'ds_wrap': 0x012D, 'sfx_slow': 0x0130}
+      'bh_wrap': 0x012A, 'ds_wrap': 0x012D, 'sfx_ay': 0x0130}
 
 
 # ---------------------------------------------------------------- assembly
@@ -280,7 +280,6 @@ PATCHES = [
     (0x8444, call(0x8903), None, 'ml_loop: drive_sfx -> pace (frame lock)'),
     (0xAED5, None, None, 'draw_hazard_sprites: LOD depth -> lodsel'),
     (0xAEF6, None, None, 'draw_hazard_sprites: LOD pointer -> lodptr'),
-    (0xE888, bytes((0xC3, 0x36, 0x81)), None, 'speech hook -> speechwrap'),
 ]
 
 
@@ -291,7 +290,6 @@ def apply_patches(banks, lock):
         0x8444: call(JT['pace']),
         0xAED5: call(JT['lodsel']) + bytes((0x18, 0x0F)),       # JR $AEE9
         0xAEF6: call(JT['lodptr']) + bytes(4),                  # + 4 NOPs
-        0xE888: bytes((0xC3, JT['speechwrap'] & 0xFF, JT['speechwrap'] >> 8)),
     }
     # sanity-check the original code we are replacing
     assert peek(banks, 0xAED5, 3) == bytes((0x3D, 0xFE, 0x0B)), 'unexpected code at $AED5'
@@ -302,12 +300,20 @@ def apply_patches(banks, lock):
         poke(banks, a, new[a])
     # boot stub: DI; 28MHz; MMU0/1 = stage 1 overlay; frame vars; JP entry_128k
     b = bytearray((0xF3, 0x01, 0x3B, 0x24))                   # DI; LD BC,$243B
-    # drive_sfx effect dispatch -> sfx_slow (only beeper effects at 3.5MHz)
+    # drive_sfx effect dispatch -> sfx_ay (beeper effects on the second AY)
     assert peek(banks, 0x8937, 5) == bytes((0x7E, 0x23, 0x66, 0x6F, 0xE9)), 'unexpected code at $8937'
-    poke(banks, 0x8937, bytes((0xC3, JT['sfx_slow'] & 0xFF, JT['sfx_slow'] >> 8, 0, 0)))
+    poke(banks, 0x8937, bytes((0xC3, JT['sfx_ay'] & 0xFF, JT['sfx_ay'] >> 8, 0, 0)))
+    # speech at 28MHz: the per-sample DJNZ delay in play_speech_128k (source
+    # $F38E, relocated to $8182 at start-up) goes from 19 to 256 iterations,
+    # so the sample rate stays within ~1% of the original
+    assert peek(banks, 0xF38D, 4) == bytes((0x06, 0x13, 0x10, 0xFE)), 'unexpected code at $F38D'
+    poke(banks, 0xF38E, bytes((0x00,)))
+    # TurboSound on (NextReg 8 bit 1), read-modify-write, in the boot stub below
     for reg, val in ((0x07, 3), (0x50, OVL_PAGE_BASE), (0x51, OVL_PAGE_BASE + 1)):
         b += bytes((0x3E, reg, 0xED, 0x79, 0x04,               # LD A,reg; OUT (C),A; INC B
                     0x3E, val, 0xED, 0x79, 0x05))              # LD A,val; OUT (C),A; DEC B
+    b += bytes((0x3E, 0x08, 0xED, 0x79, 0x04, 0xED, 0x78,      # NextReg 8 |= 2 (TurboSound)
+                0xF6, 0x02, 0xED, 0x79, 0x05))
     b += bytes((0x21, 0, 0, 0x22, LINE0 & 0xFF, LINE0 >> 8))  # LD HL,0; LD (LINE0),HL
     b += bytes((0x3E, lock, 0x32, LOCKN & 0xFF, LOCKN >> 8))   # LD A,lock; LD (LOCKN),A
     b += bytes((0xC3, ENTRY_128K & 0xFF, ENTRY_128K >> 8))     # JP entry_128k

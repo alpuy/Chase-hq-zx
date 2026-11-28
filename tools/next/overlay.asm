@@ -44,7 +44,17 @@ BACKDROPS   EQU $3000           ; 8 copies of the stage backdrop, shifted 0..7 p
 OP_SAVE     EQU $7FD2           ; 7 bytes: fast_counter, $E34B-$E34D, $A16D, $A267-$A268
 OP_RB       EQU $7FD9           ; road_buffer_offset when the phase-0 pairs were taken
 OP_VALID    EQU $7FDA           ; non-zero once they exist (cleared on stage load)
-BEEPED      EQU $7FDB           ; a 3.5MHz beeper effect ran this frame
+HY_RB       EQU $60FF           ; (scratch page) road_buffer_offset this frame
+HY_RING     EQU $6100           ; (scratch page) 32 slots x 2 words x 3 bytes
+EFF_LEFT    EQU $7FDC           ; AY2 sound effect: frames left (0 = idle)
+EFF_TYPE    EQU $7FDD           ; 0 noise, 1 tone
+EFF_VOL     EQU $7FDE           ; current volume (0..15)
+EFF_VSTEP   EQU $7FDF           ; volume decrease per frame
+EFF_P       EQU $7FE0           ; (word) noise or tone period
+EFF_DP      EQU $7FE2           ; (word) period change per frame
+EFF_ON      EQU $7FE4           ; channel needs silencing when done
+AY_REG      EQU $FFFD
+AY_DATA     EQU $BFFD
 ROADBUF_OFS EQU $A240
 DRAW_SCENE  EQU $8F5F
 FAST_COUNT  EQU $A23F
@@ -96,7 +106,7 @@ DATA        EQU $0800           ; remap table (10 bytes) then expanded LOD table
             JP hz_src           ; $0127
             JP bh_wrap          ; $012A
             JP ds_wrap          ; $012D
-            JP sfx_slow         ; $0130
+            JP sfx_ay           ; $0130
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -143,6 +153,9 @@ pp_loop:    CALL get_line
             JR C,pp_store
             XOR A
 pp_store:   LD (PHASE),A
+            PUSH AF
+            CALL ay2_tick
+            POP AF
             OR A
             JR Z,pp_tick
             ; between ticks: move road_pos one step towards where the last
@@ -272,46 +285,130 @@ ldtramp:    XOR A
             LDIR
             RET
 
-; play_speech_128k plays 4-bit samples timed by the CPU: run it at 3.5MHz.
-speechwrap: PUSH AF
-            XOR A
-            CALL set_speed
-            POP AF
-            CALL PLAY_SPEECH
-            PUSH AF
-            LD A,3
-            CALL set_speed
-            POP AF
-            RET
+; Unused: the speech now runs at 28MHz with its sample delay scaled (see
+; build_next.py, $F38E). Kept so the jump table addresses stay put.
+speechwrap: JP PLAY_SPEECH
 
 
 ; Replaces the dispatch at $8937-$893B in drive_sfx ('LD A,(HL) / INC HL /
-; LD H,(HL) / LD L,A / JP (HL)'): the effect routines (cornering squeal,
-; thud, bip...) are beeper loops timed by the CPU, so run them at 3.5MHz.
-; The engine and siren (AY) before it stay at 28MHz. DE = effect argument.
-sfx_slow:   LD A,1
-            LD (BEEPED),A
-            LD A,(HL)
-            INC HL
-            LD H,(HL)
+; LD H,(HL) / LD L,A / JP (HL)'). The original effects (crash, thud, squeal,
+; tit, bip, bow) are beeper loops that hold the CPU for 16-100 ms. Here they
+; are played on the Next's second AY (TurboSound), which needs no CPU time:
+; a noise or tone with a period sweep and a volume decay, ticked once a
+; frame by ay2_tick. In: HL -> the effect's routine address in sfx_table
+; ($893E + 4*(n-1)).
+sfx_ay:     LD A,L
+            SUB $3E
+            RRCA
+            RRCA                ; A = n-1 (0..8)
             LD L,A
+            ADD A,A
+            ADD A,L
+            ADD A,A
+            ADD A,A             ; 12 bytes per effect
+            LD E,A
+            LD D,0
+            LD HL,eff_table
+            ADD HL,DE
+            LD DE,EFF_LEFT
+            LD BC,8
+            LDIR                ; frames, type, vol, vstep, period, dperiod
+            LD A,1
+            LD (EFF_ON),A
+            RET
+
+; frames, type (0 noise / 1 tone), volume, volume step, period (word),
+; period step (word), 4 spare. Durations follow the measured beeper effects.
+eff_table:  DEFB 2,0,10,4          ; 1 cornering squeal: high hiss
+            DEFW 1,0,0,0
+            DEFB 3,0,15,5          ; 2 landing: low thump
+            DEFW 24,2,0,0
+            DEFB 2,0,15,6          ; 3 crash (high), hits on cars
+            DEFW 6,3,0,0
+            DEFB 3,0,15,5          ; 4 crash (low), hits on scenery
+            DEFW 12,3,0,0
+            DEFB 2,0,13,6          ; 5 hazard hit: thump
+            DEFW 16,2,0,0
+            DEFB 2,0,13,6          ; 6 tunnel wall
+            DEFW 8,2,0,0
+            DEFB 3,0,9,3           ; 7 cornering "tit"
+            DEFW 1,0,0,0
+            DEFB 4,1,13,2          ; 8 "bip": falling tone
+            DEFW 36,12,0,0
+            DEFB 6,1,13,2          ; 9 "bow": lower falling tone
+            DEFW 55,10,0,0
+
+; Once a frame: update or silence the AY2 effect channel A.
+ay2_tick:   LD A,(EFF_LEFT)
+            OR A
+            JR NZ,at_play
+            LD A,(EFF_ON)
+            OR A
+            RET Z
             XOR A
-            CALL set_speed
-            CALL jp_hl
-            LD A,3
-            JP set_speed
+            LD (EFF_ON),A
+            LD E,0              ; volume 0
+            LD D,8
+            CALL ay2_write
+            JR ay1_select
+at_play:    DEC A
+            LD (EFF_LEFT),A
+            LD A,(EFF_TYPE)
+            OR A
+            LD HL,(EFF_P)
+            JR NZ,at_tone
+            LD D,6              ; noise period (5 bits)
+            LD A,L
+            CP 32
+            JR C,at_np
+            LD A,31
+at_np:      LD E,A
+            CALL ay2_write
+            LD E,$37            ; mixer: noise on A only
+            JR at_mix
+at_tone:    LD D,0
+            LD E,L
+            CALL ay2_write
+            LD D,1
+            LD E,H
+            CALL ay2_write
+            LD E,$3E            ; mixer: tone on A only
+at_mix:     LD D,7
+            CALL ay2_write
+            LD A,(EFF_VOL)
+            LD E,A
+            LD D,8
+            CALL ay2_write
+            LD HL,(EFF_P)       ; sweep the period
+            LD DE,(EFF_DP)
+            ADD HL,DE
+            LD (EFF_P),HL
+            LD A,(EFF_VSTEP)    ; and decay the volume
+            LD B,A
+            LD A,(EFF_VOL)
+            SUB B
+            JR NC,at_vol
+            XOR A
+at_vol:     LD (EFF_VOL),A
+ay1_select: LD BC,AY_REG        ; leave AY 1 selected for the game
+            LD A,$FF
+            OUT (C),A
+            RET
+
+; AY2 register D = E (selects AY 2 first). Clobbers A, BC.
+ay2_write:  LD BC,AY_REG
+            LD A,$FE            ; TurboSound: select AY 2
+            OUT (C),A
+            OUT (C),D
+            LD B,AY_DATA >> 8
+            OUT (C),E
+            RET
 
 ; ---------------------------------------------------------------- objects
 ; Replaces 'CALL build_height_table' in ml_loop: first lay the road and the
 ; objects out once more at fast_counter phase 0 and keep the object pairs in
 ; a scratch page, then restore what that pass changed and do the real one.
-bh_wrap:    LD A,(BEEPED)       ; a beeper effect already took ~0.3 frame:
-            OR A                ; skip the extra pass, reuse the last pairs
-            JR Z,bh_pass
-            XOR A
-            LD (BEEPED),A
-            JP BUILD_HGT
-bh_pass:    LD A,(FAST_COUNT)
+bh_wrap:    LD A,(FAST_COUNT)
             LD (OP_SAVE),A
             LD HL,($E34B)
             LD (OP_SAVE+1),HL
@@ -376,8 +473,12 @@ ds_cnt:     ADD A,A
             ADD IX,DE
             LD A,(FAST_COUNT)
             LD C,A              ; C = fraction (kept while the scratch page is in)
+            LD A,(ROADBUF_OFS)
+            LD E,A
             LD A,SCRATCH_PG
             CALL set_mmu3
+            LD A,E
+            LD (HY_RB),A        ; road_buffer_offset, for the hysteresis ring
             LD HL,$6000         ; phase-0 copy, aligned with IX
 lo_loop:    PUSH BC
             LD E,(HL)           ; DE = this slot's phase-0 value
@@ -395,6 +496,7 @@ lo_loop:    PUSH BC
             SBC HL,DE           ; HL = nearer - this
             CALL mul_frac       ; HL = HL * C / 256 (signed)
             ADD HL,DE
+            CALL hyst           ; drop 1px back-and-forth
             LD (IX+0),L
             LD (IX+1),H
             INC IX
@@ -405,6 +507,95 @@ lo_loop:    PUSH BC
             LD A,SLOT3_PG
             CALL set_mmu3
             JP DRAW_SCENE
+
+; 1px hysteresis on a drawn object x. In: HL = new value v, IX = its
+; destination in PAIRS. State per physical road slot (road_buffer_offset +
+; slot, mod 32) and pair word, in the scratch page at HY_RING: last value
+; shown (word) and last direction (1, -1 or 0). A move of exactly 1px against
+; the last direction is held; anything else is shown and sets the direction.
+; Out: HL = value to show. Preserves BC, DE, IX.
+hyst:       PUSH BC
+            PUSH DE
+            EX DE,HL            ; DE = v
+            LD A,IXl
+            SUB PAIRS & $FF
+            LD B,A              ; byte offset in PAIRS
+            RRCA
+            RRCA
+            AND $3F             ; group, 0 = farthest
+            LD C,A
+            LD A,(HY_RB)
+            ADD A,19
+            SUB C
+            AND 31              ; physical slot
+            LD L,A
+            ADD A,A
+            ADD A,L
+            ADD A,A             ; * 6
+            BIT 1,B
+            JR Z,hy_w0
+            ADD A,3             ; second word of the pair
+hy_w0:      LD L,A
+            LD H,HY_RING >> 8   ; HL -> prev (word), dir (byte)
+            LD C,(HL)
+            INC HL
+            LD B,(HL)           ; BC = previous shown value
+            INC HL              ; HL -> dir
+            PUSH HL
+            LD H,D
+            LD L,E
+            OR A
+            SBC HL,BC           ; HL = v - prev
+            LD A,H
+            OR L
+            JR Z,hy_keepdir     ; no change
+            LD A,H              ; exactly +1 or -1?
+            OR A
+            JR NZ,hy_m1
+            LD A,L
+            DEC A
+            JR NZ,hy_big
+            LD A,1
+            JR hy_one
+hy_m1:      INC A               ; H = $FF?
+            JR NZ,hy_big
+            LD A,L
+            INC A
+            JR NZ,hy_big
+            LD A,$FF
+hy_one:     POP HL              ; -> dir
+            LD B,A              ; sign of this 1px move (B: prev no longer needed... keep C)
+            LD A,(HL)
+            OR A
+            JR Z,hy_setdir      ; no direction yet: accept
+            CP B
+            JR Z,hy_store       ; same direction: accept
+            ; 1px against the last direction: hold the previous value
+            DEC HL
+            LD D,(HL)
+            DEC HL
+            LD E,(HL)
+            EX DE,HL            ; HL = previous
+            POP DE
+            POP BC
+            RET
+hy_big:     LD A,H              ; sign of a larger move
+            RLCA
+            SBC A,A             ; $FF if negative, 0 if positive
+            OR 1                ; -> $FF or 1
+            POP HL
+            LD B,A
+hy_setdir:  LD (HL),B
+            JR hy_store
+hy_keepdir: POP HL
+hy_store:   DEC HL              ; store v as the new shown value
+            LD (HL),D
+            DEC HL
+            LD (HL),E
+            EX DE,HL            ; HL = v
+            POP DE
+            POP BC
+            RET
 
 ; HL = HL * C / 256, HL signed, C unsigned. Clobbers A, B. Preserves C, DE.
 mul_frac:   PUSH DE
@@ -796,7 +987,39 @@ hz_inrange: LD C,A
 ; tick: on other phases save and restore what it writes.
 ahc_wrap:   LD A,(PHASE)
             OR A
-            JP Z,ANIMATE_HERO
+            JR NZ,ahc_off
+            ; tick frame: it may also move the car sideways (skids, crashes):
+            ; spread that road_pos change over the tick's frames as well
+            LD HL,(ROAD_POS)
+            PUSH HL
+            CALL ANIMATE_HERO
+            POP DE              ; DE = road_pos before
+            LD HL,(ROAD_POS)
+            OR A
+            SBC HL,DE           ; HL = change
+            RET Z
+            PUSH DE
+            PUSH HL
+            XOR A
+            CALL div_k          ; HL = floor(change / K)
+            EX DE,HL            ; DE = step
+            LD HL,(LAT_STEP)
+            ADD HL,DE
+            LD (LAT_STEP),HL
+            POP HL              ; change
+            OR A
+            SBC HL,DE           ; change - step
+            PUSH DE
+            EX DE,HL
+            LD HL,(LAT_LEFT)
+            ADD HL,DE
+            LD (LAT_LEFT),HL
+            POP DE              ; step
+            POP HL              ; before
+            ADD HL,DE
+            LD (ROAD_POS),HL    ; shown now: before + step
+            RET
+ahc_off:
             LD HL,ahc_list
             LD DE,AHC_BUF
             CALL ahc_copy_out
