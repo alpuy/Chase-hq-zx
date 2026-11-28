@@ -24,9 +24,11 @@ import video as V
 
 ROAD_POS, SPEED, GEAR, TURBOS, BOOST = 0xA26C, 0xA24A, 0xA253, 0xA170, 0xA24E
 CENTRE = 0x109
-GEAR_UP, GEAR_DOWN = 230, 150   # speed for high gear / back to low gear
+GEAR_UP, GEAR_DOWN = 190, 120   # speed for high gear / back to low gear
+ROAD_XR = 0xEAFC            # ... and from the right-hand edge
 ROAD_X = 0xEAFE             # car's offset from the road for the nearest slice
 FORK, FORK_SEEN, HAZARDS, N_SLOTS = 0xA269, 0xA265, 0xA188, 6
+OFF_ROAD = 0xA23E
 FORK_TAKEN = 0xA249         # 1: right branch
 FORK_LX, FORK_RX = 0xE8FE, 0xEDFC   # the branches' own x-positions (as $A4F6 reads)
 FORK_R_MID = int(os.environ.get('BOT_FORK_MID', 180))   # middle of the right branch
@@ -59,10 +61,13 @@ class Bot:
         pos = sw(ROAD_POS)
         vel = 0 if self.prev is None else pos - self.prev
         self.prev = pos
-        # where the middle of the road is: the game's own offset of the car
-        # from the road (0 in the middle, + to the left, about one unit per
-        # road_pos unit), smoothed since it wobbles with the drawn curve
-        off = sw(ROAD_X)
+        # where the middle of the road is, from the game's own x-positions of
+        # the road edges for the nearest slice (0 in the middle, + to the
+        # left, about one unit per road_pos unit), smoothed since they wobble
+        # with the drawn curve
+        # equal room on both sides, by the game's own off-road tests: the
+        # left word must stay below 64 and the right one at 190 or more
+        off = (sw(ROAD_X) + sw(ROAD_XR) - 254) // 2
         if mem[FORK]:                   # on a branch: measure from that branch
             off = sw(FORK_RX) - FORK_R_MID if mem[FORK_TAKEN] else sw(FORK_LX)
         self.off = off if self.off is None else self.off + (off - self.off) * 0.25
@@ -172,7 +177,10 @@ def main():
                      f'road_pos ${pos:03X} (objetivo ${bot.tgt:03X})   t {f / 50:6.1f} s', fill=(220, 220, 220))
         ff.stdin.write(np.concatenate([np.asarray(lab), img], 0).tobytes())
         if log and f >= RACE_FROM:
-            log.write(f'{f} {pos} {mem[SPEED] | mem[SPEED + 1] << 8} {mem[0x8007]} {"+".join(keys)}\n')
+            sw = lambda a: (mem[a] | mem[a + 1] << 8) - (0x10000 if mem[a + 1] & 0x80 else 0)
+            log.write(f'{f} {pos} {mem[SPEED] | mem[SPEED + 1] << 8} {mem[0x8007]} {"+".join(keys)} '
+                      f'fork={mem[FORK]}/{mem[FORK_TAKEN]} x={sw(ROAD_X)} lx={sw(FORK_LX)} rx={sw(FORK_RX)} '
+                      f'off={mem[OFF_ROAD]} gear={mem[GEAR]}\n')
     ff.stdin.close()
     ff.wait()
     print('wrote', args.out)
