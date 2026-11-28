@@ -270,11 +270,33 @@ Otros modos: `original` (solo los dibujos del juego, con profundidad continua
 y anclado), `nearest` y `box` (intermedios desde el dibujo inmediatamente
 mayor).
 
-**Memoria: caben todas las piezas.** Cada fase dispone de hasta 4 páginas
-de escenario de 8 KB (bancos 14 en adelante). Las piezas se reparten entre
-ellas empezando por las más grandes, y los sprites compartidos se reutilizan
-dentro de cada página. Los punteros de pieza del juego apuntan a un
-directorio en la página fija de código (página, dirección real por pieza):
+**Objetos de borde como un único sprite (por defecto; `--no-compose` lo
+desactiva).** En el original, árboles, postes y edificios son una pila de
+piezas: unas de alto fijo y otras que se estiran repitiendo filas hasta una
+fracción de la escala de perspectiva. Por eso, al acercarse, el árbol se
+alargaba desde el centro. Ahora la build (`compose.py`) monta cada objeto una
+sola vez tal como el juego lo dibuja a la distancia más cercana. El resultado
+es una imagen de hasta 64 px de ancho y 200 de alto, en la que solo se
+conserva como opaca la tinta de las piezas sin máscara. A partir de esa imagen
+genera los 30 tamaños escalando por igual en alto y ancho, con la escala de
+perspectiva del juego y por vecino más próximo. Así ninguna parte se estira:
+el objeto entero se hace más pequeño con la distancia. En el flujo del objeto,
+la pila se sustituye por una sola pieza de alto fijo. Los bitmaps se guardan
+con la fila de abajo primero, como los del juego. El dibujado de objetos baja
+del 22,5 % al 17,5 % del frame, porque es un sprite en vez de varios.
+
+**Memoria.** Las páginas de escenario de 8 KB son un fondo común a todas las
+fases: páginas 29-95, es decir, bancos 14-47, con lo que el NEX sigue en modo
+768 KB. Las imágenes idénticas comparten bitmaps entre el lado izquierdo y el
+derecho y entre fases. Un objeto que no cabe en una página se reparte por
+tramos de niveles consecutivos. Su entrada de directorio lleva la página 0 y
+apunta a una lista (último nivel, página, dirección), y `dir_map` elige el
+tramo con el nivel fino (`FINEQ`) ya calculado. En total ocupan 234 KB en 33
+páginas. La página auxiliar de `SCRATCH_PG` pasa de la 40 a la 28, reservada:
+antes caía dentro de las páginas de escenario de la fase 3 y podía pisarlas.
+
+Los punteros de pieza del juego apuntan a un directorio en la página fija de
+código (página, dirección real por pieza):
 - `part_sel` (gancho en $91B6, objetos estirables) y `obj_idx` (señales)
   mapean en $2000-$3FFF la página de cada pieza antes de leerla. Cada pieza
   se lee y se dibuja entera antes de pasar a la siguiente.
@@ -282,9 +304,9 @@ directorio en la página fija de código (página, dirección real por pieza):
 - La lista de punteros a redirigir al cargar la fase está en $2000 de la
   página normal.
 
-Uso por fase: 8,5 KB (2 páginas), 10,8 KB (2), 16,9 KB (3), 6,7 KB (1) y
-14,6 KB (2). Comprobado en el simulador recorriendo las 5 fases con el modo de
-prueba del juego (tecla 2), sin errores gráficos.
+Comprobado en el simulador recorriendo las 5 fases con el modo de prueba del
+juego (tecla 2), sin errores gráficos. La partida coincide segundo a segundo
+con la de la versión anterior, y se mantienen los 50 fps.
 
 **Medido con la primera versión (`box`)** (1000 frames, fase 1):
 - cambios de tamaño cada 8,5 frames de mediana frente a 24, siempre de 1 px

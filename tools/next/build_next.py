@@ -22,13 +22,18 @@ import argparse, json, math, os, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import stagedata as sd
+import compose
 from skoolkit.snapshot import Snapshot
 
 OVL_BANK_BASE = 8                 # 16K banks 8..13 = stages 1..6 (pages 16..27)
 OVL_PAGE_BASE = OVL_BANK_BASE * 2
-SCN_BANK_BASE = 14                # scenery pages: 16K banks 14.. (SCN_PAGES_PER_STAGE pages per stage)
-SCN_PAGES_PER_STAGE = 4
-SCN_PAGE_BASE = SCN_BANK_BASE * 2
+SCN_BANK_BASE = 14                # scenery pages: 16K banks 14..47, shared by all stages
+SCRATCH_PAGE = SCN_BANK_BASE * 2  # page 28: the overlay's scratch page (SCRATCH_PG)
+SCN_PAGE_BASE = SCRATCH_PAGE + 1
+SCN_PAGE_LAST = 95                # bank 47: the NEX stays in 768K mode
+SCN_COMPOSE = True     # stretchy objects drawn as one uniformly scaled sprite
+COMPS, COMP_PLACE = {}, {}
+CODE_LEN = 0
 SCN_ORG = 0x2000                  # mapped at $2000-$3FFF while roadside objects are drawn
 DATA = 0x0A00
 BACKDROPS = 0x3000
@@ -261,7 +266,7 @@ def level_depth(q):
     return q / 2 if q <= 20 else 10 + (q - 20)
 
 
-def scenery_parts(mem):
+def scenery_parts(mem, skip_defs=()):
     """{part: [patch addresses]} for every part used by stretchy/simple objects."""
     w = lambda a: mem[a] | mem[a + 1] << 8
     parts = {}
@@ -270,6 +275,8 @@ def scenery_parts(mem):
         for i in range(1, 31):
             e = base + 7 * i
             rt, arg = w(e + 5), w(e + 3)
+            if e + 3 in skip_defs:
+                continue
             side = 'R' if rt in (0x9171, 0x92E1) else 'L'
             if rt in STRETCHY:
                 j = arg
@@ -478,9 +485,185 @@ def expand_part(mem, part, alloc, shared=None, generate=True):
     return base, bytes(out)
 
 
+class Pool:
+    """8K scenery pages shared by all stages (any page can be mapped at
+    SCN_ORG while a part is drawn)."""
+    def __init__(self, first, last):
+        self.first, self.last, self.pages = first, last, []
+
+    def new(self):
+        if self.first + len(self.pages) > self.last:
+            raise SystemExit(f'scenery needs more than {self.last - self.first + 1} pages')
+        pg = [self.first + len(self.pages), bytearray(0x2000), SCN_ORG, {}]
+        self.pages.append(pg)
+        return pg
+
+    def fit(self, n):
+        for pg in self.pages:
+            if 0x2000 - (pg[2] - SCN_ORG) >= n:
+                return pg
+        return self.new()
+
+    @staticmethod
+    def take(pg, n):
+        a = pg[2]
+        pg[2] += n
+        return a
+
+
+POOL = None
+COMP_HDR = 2 + 3 * SCN_LEVELS + 3
+
+
+def comp_sizes(comp):
+    """Per level q: index of its size; sizes: (box, h, bmp, pre, xoff, wq, sc).
+    Every level is the whole composed image scaled uniformly by the game's
+    perspective (nearest neighbour), bottom-anchored."""
+    W, Hh = comp['w'], comp['h']
+    d0 = 1.5                         # the nearest LOD's depth (pairs 1-2)
+    sizes, lv, seen = [], [], {}
+    for q in range(1, SCN_LEVELS + 1):
+        dc = level_depth(q)
+        sc = 1.0 if dc <= d0 else yscale(None, dc) / yscale(None, d0)
+        h = max(2, round(Hh * sc))
+        wq = max(1, round(W * sc))
+        if (wq, h) not in seen:
+            new = scale_nearest(comp['rows'], W, Hh, wq, h)[::-1]   # stored bottom first
+            if wq + 4 <= 64:
+                box = (wq + 4 + 7) // 8
+                xoff = (box * 8 - 4 - wq) // 2
+                bmp = encode_masked(new, wq, box, xoff)
+                pre = encode_masked(new, wq, box, xoff + 4)
+            else:                    # as wide as the plotter allows: byte steps,
+                box = (wq + 7) // 8  # like the game's own big unmasked sprites
+                xoff = (box * 8 - wq) // 2
+                bmp = encode_masked(new, wq, box, xoff)
+                pre = None
+            seen[(wq, h)] = len(sizes)
+            sizes.append((box, h, bmp, pre, xoff, wq, sc))
+        lv.append(seen[(wq, h)])
+    return lv, sizes
+
+
+def comp_header(lv, sizes, side, x0, W, tab_at, local):
+    """The part header: LOD table, 30 (offset, entry) pairs, 30 centres,
+    sign, offset min/max. local: size index -> entry in this chunk's table
+    (levels drawn from another chunk get a dummy entry)."""
+    levels = []
+    for si in lv:
+        box, h, _, _, xoff, wq, sc = sizes[si]
+        if side == 'R':
+            boff = round(x0 * sc) - xoff
+            centre = boff + xoff + wq / 2
+        else:
+            right = (x0 + W) * sc + (box * 8 - xoff - wq)
+            boff = round(16 - right)
+            centre = 16 - boff - box * 8 + xoff + wq / 2
+        levels.append((boff, local.get(si, 0), centre))
+    out = bytearray((tab_at & 0xFF, tab_at >> 8))
+    for boff, idx, _ in levels:
+        out += bytes((boff & 0xFF, 7 * idx + 2))
+    for _, _, c in levels:
+        out += bytes((max(-128, min(127, round(c))) & 0xFF,))
+    out += bytes((1 if side == 'R' else 0xFF, min(b for b, _, _ in levels) & 0xFF,
+                  max(b for b, _, _ in levels) & 0xFF))
+    assert len(out) == COMP_HDR
+    return bytes(out)
+
+
+def place_composites(allcomps):
+    """allcomps: {stage: composites()}. Identical images (left/right, other
+    stages) share their bitmaps. Each image's sizes are cut into chunks of
+    consecutive levels that fit a page; every chunk holds its sizes' table
+    and bitmaps plus one header per variant (side, x offset). Returns
+    {(stage, key): [(qmax, page, header address)]}."""
+    groups = {}
+    for stage, comps in allcomps.items():
+        for key, (c, _) in comps.items():
+            sig = (c['w'], c['h'], tuple((tuple(p), tuple(o)) for p, o in c['rows']))
+            g = groups.setdefault(sig, {'comp': c, 'vars': {}})
+            g['vars'].setdefault((key[1], c['x0']), []).append((stage, key))
+    result = {}
+    for g in sorted(groups.values(), key=lambda g: -g['comp']['w'] * g['comp']['h']):
+        c = g['comp']
+        lv, sizes = comp_sizes(c)
+        nvar = len(g['vars'])
+        cost = [7 + len(s[2]) + (len(s[3]) if s[3] else 0) for s in sizes]
+        # chunks of consecutive sizes (they come in level order)
+        chunks, cur, used = [], [], COMP_HDR * nvar
+        for si, n in enumerate(cost):
+            if cur and used + n > 0x2000:
+                chunks.append(cur)
+                cur, used = [], COMP_HDR * nvar
+            if used + n > 0x2000:
+                raise SystemExit(f'composite {c["w"]}x{c["h"]}: one size does not fit a page')
+            cur.append(si)
+            used += n
+        chunks.append(cur)
+        placed = {v: [] for v in g['vars']}
+        for ch in chunks:
+            n = COMP_HDR * nvar + sum(cost[si] for si in ch)
+            pg = POOL.fit(n) if ch is chunks[-1] else POOL.new()
+            base = Pool.take(pg, n)
+            local = {si: i for i, si in enumerate(ch)}
+            tab_at = base + COMP_HDR * nvar
+            at_b = tab_at + 7 * len(ch)
+            tab, bits = bytearray(), bytearray()
+            for si in ch:
+                box, h, bmp, pre = sizes[si][:4]
+                a_bmp = at_b + len(bits)
+                bits += bmp
+                a_pre = a_bmp
+                if pre:
+                    a_pre = at_b + len(bits)
+                    bits += pre
+                tab += bytes((box, 1, h, a_bmp & 0xFF, a_bmp >> 8, a_pre & 0xFF, a_pre >> 8))
+            blob = bytearray()
+            qmax = max(q + 1 for q in range(SCN_LEVELS) if lv[q] in local)
+            for i, (side, x0) in enumerate(g['vars']):
+                blob += comp_header(lv, sizes, side, x0, c['w'], tab_at, local)
+                placed[(side, x0)].append((qmax, pg[0], base + COMP_HDR * i))
+            blob += tab + bits
+            assert len(blob) == n
+            pg[1][base - SCN_ORG:base - SCN_ORG + n] = blob
+        for v, users in g['vars'].items():
+            for u in users:
+                result[u] = placed[v]
+    return result
+
+
+def composites(mem):
+    """{(stream, side): (composed image, [defs arg sites])} for stretchy
+    objects that can be drawn as one sprite (<= 64 px wide)."""
+    w = lambda a: mem[a] | mem[a + 1] << 8
+    scale = yscale(None, 1.5)
+    out = {}
+    for ptr in (0x5CFA, 0x5D00):
+        base = w(ptr)
+        for i in range(1, 31):
+            e = base + 7 * i
+            rt, arg = w(e + 5), w(e + 3)
+            if rt not in STRETCHY:
+                continue
+            side = 'R' if rt == 0x9171 else 'L'
+            key = (arg, side)
+            if key not in out:
+                try:
+                    c = compose.compose(mem, arg, side, scale)
+                except Exception:
+                    c = None
+                if not c or c['w'] > 64 or c['h'] > 200:
+                    continue
+                out[key] = (c, [])
+            out[key][1].append(e + 3)
+    return out
+
+
 def build_overlay(code, mem, stage):
     ovl = bytearray(0x4000)
     ovl[0x0100:0x0100 + len(code)] = code
+    global CODE_LEN
+    CODE_LEN = len(code)
     stats = {}
     if mem is None:
         return ovl, stats
@@ -506,31 +689,22 @@ def build_overlay(code, mem, stage):
     # Scenery parts live in as many 8K scenery pages as needed, each mapped at
     # SCN_ORG while its part is drawn. The game's part pointers are redirected
     # to a directory here in the normal overlay: (page, real address) per part.
-    parts = sorted(scenery_parts(mem).items())
+    comps = COMPS.get(stage, {})
+    composed_sites = {s for _, sites in comps.values() for s in sites}
+    parts = sorted(scenery_parts(mem, skip_defs=composed_sites).items())
     dry = lambda n: SCN_ORG
     gen = SCN_SPRITES != 'original'
     size = {p: len(expand_part(mem, p, dry, None, generate=gen)[1]) for p, _ in parts}
-    pages = []          # [page number, bytearray, free start, shared cache]
-    first_page = SCN_PAGE_BASE + SCN_PAGES_PER_STAGE * (stage - 1)
     where = {}
     for part, sites in sorted(parts, key=lambda ps: -size[ps[0]]):
         if size[part] > 0x2000:
             raise SystemExit(f'stage {stage}: part ${part:04X} needs {size[part]} bytes, more than a page')
-        for pg in pages:
-            if 0x2000 - (pg[2] - SCN_ORG) >= size[part]:
-                break
-        else:
-            if len(pages) == SCN_PAGES_PER_STAGE:
-                raise SystemExit(f'stage {stage}: scenery needs more than {SCN_PAGES_PER_STAGE} pages')
-            pg = [first_page + len(pages), bytearray(0x2000), SCN_ORG, {}]
-            pages.append(pg)
+        pg = POOL.fit(size[part])
         def alloc(n, pg=pg):
             if 0x2000 - (pg[2] - SCN_ORG) < n:
                 return None
-            a = pg[2]
-            pg[2] += n
-            return a
-        a, data = expand_part(mem, part, alloc, pg[3], generate=gen)
+            return Pool.take(pg, n)
+        a, data = expand_part(mem, part, alloc, pg[3].setdefault(stage, {}), generate=gen)
         if a is None:
             raise SystemExit(f'stage {stage}: scenery part ${part:04X} did not fit its page')
         pg[1][a - SCN_ORG:a - SCN_ORG + len(data)] = data
@@ -543,9 +717,39 @@ def build_overlay(code, mem, stage):
         e = dir_at + 3 * i
         ovl[e:e + 3] = bytes((page, a & 0xFF, a >> 8))
         dir_of[part] = e
-    if dir_at + 3 * len(parts) > SCN_ORG:
+    # composed objects: a directory entry and a one-part stream each
+    # ('fixed height' part, terminator), also in the always-mapped page. An
+    # object cut into level ranges has page 0 and a list of
+    # (last level, page, header address) instead.
+    # records go after the directory, or in the gap between the code and DATA
+    regions = [[dir_at + 3 * len(parts), SCN_ORG], [0x0100 + CODE_LEN, DATA]]
+    if regions[0][0] > SCN_ORG:
         raise SystemExit(f'stage {stage}: no room for the scenery directory below ${SCN_ORG:04X}')
-    patches = [(site, dir_of[part]) for part, sites in parts for site in sites]
+    comp_patches = []
+    for key, (c, sites) in comps.items():
+        chunks = COMP_PLACE[(stage, key)]
+        n = 3 + (4 * len(chunks) if len(chunks) > 1 else 0) + 4
+        for r in regions:
+            if r[1] - r[0] >= n:
+                break
+        else:
+            raise SystemExit(f'stage {stage}: no room for the composed object directory')
+        d = r[0]
+        r[0] += n
+        if len(chunks) == 1:
+            _, page, a = chunks[0]
+            ovl[d:d + 3] = bytes((page, a & 0xFF, a >> 8))
+        else:
+            lst = d + 3
+            ovl[d:d + 3] = bytes((0, lst & 0xFF, lst >> 8))
+            for i, (qmax, page, a) in enumerate(chunks):
+                q = SCN_LEVELS if i == len(chunks) - 1 else qmax
+                ovl[lst + 4 * i:lst + 4 * i + 4] = bytes((q, page, a & 0xFF, a >> 8))
+        st = d + n - 4
+        ovl[st:st + 4] = bytes((0x02, d & 0xFF, d >> 8, 0x01))
+        comp_patches += [(site, st) for site in sites]
+    nxt = regions[0][0]
+    patches = [(site, dir_of[part]) for part, sites in parts for site in sites] + comp_patches
     # the patch list is only read at stage load, with the normal page mapped:
     # it can go in the normal page's free $2000-$2FFF
     plist = SCN_ORG
@@ -554,9 +758,7 @@ def build_overlay(code, mem, stage):
     for i, (site, a) in enumerate(patches):
         ovl[plist + 4 * i:plist + 4 * i + 4] = bytes((site & 0xFF, site >> 8, a & 0xFF, a >> 8))
     ovl[DATA + 10:DATA + 12] = bytes((plist & 0xFF, plist >> 8))
-    stats['scenery'] = {'parts': len(parts), 'pages': len(pages),
-                        'bytes': sum(pg[2] - SCN_ORG for pg in pages)}
-    stats['_scn'] = {pg[0]: pg[1] for pg in pages}
+    stats['scenery'] = {'parts': len(parts), 'composed': len(comps), 'dir_end': nxt}
     # 8 copies of the backdrop (normal one at $5C00: 24 rows x 10 bytes),
     # rotated left by 0..7 px, each in its own page as draw_road needs
     for k in range(8):
@@ -735,6 +937,8 @@ def main():
                          "derives every smaller size from it by perspective; 'original' uses only "
                          "the game's own sprites; 'nearest'/'box' add in-between sizes from the "
                          "nearest bigger original")
+    ap.add_argument('--no-compose', action='store_true',
+                    help='keep stretchy roadside objects as stacks of parts')
     ap.add_argument('--no-smooth-objects', action='store_true',
                     help='phase 2 without the phase-0 interpolation of roadside objects')
     ap.add_argument('--persp-fix', default=None,
@@ -742,8 +946,9 @@ def main():
     ap.add_argument('--k', type=int, default=1,
                     help='phase 2: split each original tick into K frames (5 = 50 fps at original speed)')
     args = ap.parse_args()
-    global SCN_SPRITES
+    global SCN_SPRITES, SCN_COMPOSE
     SCN_SPRITES = args.scenery_sprites
+    SCN_COMPOSE = not args.no_compose
     if args.lock is None:
         args.lock = max(1, 5 // args.k)
     os.makedirs(args.out, exist_ok=True)
@@ -766,18 +971,26 @@ def main():
         poke(banks, 0xE760, fix[176:])   # persp_x_delta_left, 8 x 22
 
     extra, summary = {}, {'k': args.k, 'lock': args.lock, 'code_bytes': len(code), 'stages': {}}
+    global POOL, COMPS, COMP_PLACE
+    POOL = Pool(SCN_PAGE_BASE, SCN_PAGE_LAST)
+    mems = {s: sd.load_stage(args.z80, s)[0] for s in range(1, 6)}
+    COMPS = {s: composites(m) for s, m in mems.items()} if SCN_COMPOSE else {}
+    COMP_PLACE = place_composites(COMPS)
     for stage in range(1, 7):
-        mem = sd.load_stage(args.z80, stage)[0] if stage <= 5 else None
-        ovl, stats = build_overlay(code, mem, stage)
+        ovl, stats = build_overlay(code, mems.get(stage), stage)
         extra[OVL_BANK_BASE + stage - 1] = ovl
-        for page, data in stats.pop('_scn', {}).items():
-            bank = extra.setdefault(page // 2, bytearray(0x4000))
-            bank[(page % 2) * 0x2000:(page % 2) * 0x2000 + 0x2000] = data
         summary['stages'][stage] = stats
+    extra.setdefault(SCRATCH_PAGE // 2, bytearray(0x4000))
+    for page, data, free, _ in POOL.pages:
+        bank = extra.setdefault(page // 2, bytearray(0x4000))
+        bank[(page % 2) * 0x2000:(page % 2) * 0x2000 + 0x2000] = data
+    summary['scenery_pages'] = len(POOL.pages)
+    summary['scenery_bytes'] = sum(free - SCN_ORG for _, _, free, _ in POOL.pages)
     nex = os.path.join(args.out, 'ChaseHQ-Next.nex')
     write_nex(nex, banks, extra)
     json.dump(summary, open(os.path.join(args.out, 'summary.json'), 'w'), indent=1)
-    print(f'wrote {nex} ({os.path.getsize(nex)} bytes); overlay code {len(code)} bytes')
+    print(f'wrote {nex} ({os.path.getsize(nex)} bytes); overlay code {len(code)} bytes; '
+          f'scenery {summary["scenery_bytes"]} bytes in {summary["scenery_pages"]} pages')
     for s, st in summary['stages'].items():
         if st:
             print(f' stage {s}: overlay used {st["bytes_used"]} / 16384 bytes; scenery {st.get("scenery")}')

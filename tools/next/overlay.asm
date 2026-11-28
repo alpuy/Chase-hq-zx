@@ -69,7 +69,7 @@ DRAW_SCENE  EQU $8F5F
 FAST_COUNT  EQU $A23F
 PAIRS       EQU $EAB0           ; layout_objects' 20 (x, x) pairs, nearest slot last
 PAIRS_LEN   EQU 80
-SCRATCH_PG  EQU 40              ; spare 8K Next page mapped at $6000 while copying
+SCRATCH_PG  EQU 28              ; spare 8K Next page (bank 14, kept out of the scenery pool) mapped at $6000 while copying
 SLOT3_PG    EQU 11              ; normal page in slot 3 ($6000-$7FFF): bank 5 upper half
 BUILD_HGT   EQU $CD3A
 LAYOUT_ROAD EQU $B9F4
@@ -668,13 +668,34 @@ oi_orig:    LD A,B
 dir_map:    PUSH HL
             EX DE,HL
             LD A,(HL)           ; page
-            CALL set_mmu1
+            OR A
+            JR Z,dm_split
+dm_go:      CALL set_mmu1
             INC HL
             LD E,(HL)
             INC HL
             LD D,(HL)
             POP HL
             RET
+; page 0: a composed object cut into level ranges; the entry points to a
+; list of (last level, page, address): take the first with level >= FINEQ
+dm_split:   INC HL
+            LD E,(HL)
+            INC HL
+            LD D,(HL)
+            EX DE,HL
+            LD A,(FINEQ)
+            LD D,A
+dm_next:    LD A,(HL)
+            INC HL
+            CP D
+            JR NC,dm_hit
+            INC HL
+            INC HL
+            INC HL
+            JR dm_next
+dm_hit:     LD A,(HL)
+            JR dm_go
 
 ; Replaces 'EX DE,HL / LD E,(HL) / INC HL / LD D,(HL)' at $91B6 in the
 ; stretchy object loop: DE = part pointer; out HL = part + 1, DE = its LOD
