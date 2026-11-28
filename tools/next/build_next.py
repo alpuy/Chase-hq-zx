@@ -26,14 +26,15 @@ from skoolkit.snapshot import Snapshot
 
 OVL_BANK_BASE = 8                 # 16K banks 8..13 = stages 1..6 (pages 16..27)
 OVL_PAGE_BASE = OVL_BANK_BASE * 2
-DATA = 0x0400
+DATA = 0x0800
+BACKDROPS = 0x3000
 BOOT = 0x7636                     # dead stage-1 spare space (also used by the Makefile)
 ENTRY_128K = 0xE816
 LOCKN, LINE0 = 0x7F8D, 0x7F90
 JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
       'ldtramp': 0x010C, 'speechwrap': 0x010F, 'rm_speed': 0x0112,
       'hz_step': 0x0115, 'hh_gate': 0x0118, 'ahc_wrap': 0x011B,
-      'mhc_wrap': 0x011E}
+      'mhc_wrap': 0x011E, 'shw': 0x0121, 'hx_tick': 0x0124, 'hz_src': 0x0127}
 
 
 # ---------------------------------------------------------------- assembly
@@ -45,7 +46,7 @@ JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
 # spread over the K frames.
 GATED = {'keyscan', 'check_time_up', 'check_user_input', 'handle_perp_caught',
          'spawn_cars', 'cycle_counters', 'sfx_hook',
-         'scroll_horizon', 'spawn_hazards', 'drive_helicopter',
+         'spawn_hazards', 'drive_helicopter',
          'choose_dirt_and_stones', 'layout_dirt_and_stones', 'move_helicopter',
          'check_scenery_collisions', 'speed_score', 'update_scoreboard',
          'calc_overtake_bonus', 'drive_chatter', 'draw_smash_bar', 'exit_fork'}
@@ -236,6 +237,16 @@ def build_overlay(code, mem, stage):
     if blob_at + len(blob) > 0x4000:
         raise SystemExit(f'stage {stage}: overlay data too big')
     ovl[blob_at:blob_at + len(blob)] = blob
+    if blob_at + len(blob) > BACKDROPS:
+        raise SystemExit(f'stage {stage}: LOD data overlaps the backdrop copies')
+    # 8 copies of the backdrop (normal one at $5C00: 24 rows x 10 bytes),
+    # rotated left by 0..7 px, each in its own page as draw_road needs
+    for k in range(8):
+        for row in range(24):
+            bits = int.from_bytes(mem[0x5C00 + row * 10:0x5C00 + row * 10 + 10], 'big')
+            bits = ((bits << k) | (bits >> (80 - k))) & ((1 << 80) - 1)
+            a = BACKDROPS + k * 0x100 + row * 10
+            ovl[a:a + 10] = bits.to_bytes(10, 'big')
     remap = bytearray()
     for p in ptrs:
         remap += bytes((newaddr[p] & 0xFF, newaddr[p] >> 8))
@@ -304,6 +315,15 @@ def apply_phase2(banks, calls, syms):
     assert peek(banks, 0xBE08, 4) == bytes((0xED, 0x5B, 0x4A, 0xA2)), 'unexpected code at $BE08'
     assert peek(banks, 0xADBE, 3) == bytes((0xDD, 0x4E, 0x0E)), 'unexpected code at $ADBE'
     assert peek(banks, 0xAEC8, 3) == bytes((0xDD, 0x6E, 0x0B)), 'unexpected code at $AEC8'
+    assert peek(banks, 0xB86B, 7) == bytes((0x21, 0x5E, 0xA2, 0x35, 0x20, 0x18, 0x70)), 'unexpected code at $B86B'
+    # LD HL,horizon_x_scroll / DEC (HL) / JR NZ,$B889 / LD (HL),B
+    #   -> CALL hx_tick / JR NZ,$B889 / NOP / NOP
+    poke(banks, 0xB86B, call(JT['hx_tick']) + bytes((0x20, 0x889 - 0x870 & 0xFF, 0, 0)))
+    # horizon source selection in draw_road: keep 'LD A,shift' at $C7E7 (its
+    # operand is written by scroll_horizon); replace what follows with
+    # CALL hz_src / JR $C7F2
+    assert peek(banks, 0xC7E9, 9) == bytes((0x1F, 0x21, 0x00, 0x5B, 0x30, 0x03, 0x21, 0x00, 0x5C)), 'unexpected code at $C7E9'
+    poke(banks, 0xC7E9, call(JT['hz_src']) + bytes((0x18, 0x04)) + bytes(4))
     poke(banks, 0xBE08, call(JT['rm_speed']) + bytes(1))            # + NOP
     poke(banks, 0xADBE, call(JT['hz_step']) + bytes((0x18, 0x0A)))  # JR $ADCD
     poke(banks, 0xAEC8, bytes((0xC3, JT['hh_gate'] & 0xFF, JT['hh_gate'] >> 8)))
@@ -312,6 +332,9 @@ def apply_phase2(banks, calls, syms):
             poke(banks, site, call(syms[f'gs_{target:04x}']))
         elif name == 'animate_hero_car':
             poke(banks, site, call(JT['ahc_wrap']))
+        elif name == 'scroll_horizon':
+            assert target == 0xB848
+            poke(banks, site, call(JT['shw']))
         elif name == 'move_hero_car':
             assert target == 0xB063
             poke(banks, site, call(JT['mhc_wrap']))

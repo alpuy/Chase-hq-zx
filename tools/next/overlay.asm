@@ -25,6 +25,20 @@ AHC_BUF     EQU $7F9C           ; animate_hero_car state save area (23 bytes)
 LAT_STEP    EQU $7FB4           ; (word) road_pos change applied per frame
 LAT_LEFT    EQU $7FB6           ; (word) road_pos change still to apply
 ROAD_POS    EQU $A26C
+SH_A        EQU $7FB8           ; scroll amount move_hero_car leaves in A'
+HX_FINE     EQU $7FB9           ; (word) horizon x step countdown in frames
+HH_OLD      EQU $7FBB           ; hazard lateral position before its handler
+LAT_HSTEP   EQU $7FBC           ; 6 bytes: per-hazard lateral step
+LAT_HLEFT   EQU $7FC2           ; 6 bytes: per-hazard lateral change pending
+LAT_HEXP    EQU $7FC8           ; 6 bytes: value we expect to find (else drop)
+HX_COUNT    EQU $A25E           ; horizon_x_scroll
+HX_PERIOD   EQU $7FCE           ; (word) frames between horizon steps (B*K)
+HX_ASTEP    EQU $7FD0           ; signed step (in 4px units) of the last step
+HX_SUB      EQU $7FD1           ; last sub-step pixel offset (kept on straights)
+CURVATURE   EQU $A25C           ; current_curvature (signed)
+HZ_SHIFT    EQU $C7E8           ; operand of 'LD A,x': horizon shift 0..19
+BACKDROPS   EQU $3000           ; 8 copies of the stage backdrop, shifted 0..7 px, one per page
+SCROLL_HOR  EQU $B848
 MOVE_HERO   EQU $B063
 SPEED       EQU $A24A
 HAZARDS     EQU $A188           ; 6 x 20 bytes
@@ -44,7 +58,7 @@ PLAY_SPEECH EQU $8136
 ANIMATE_HERO EQU $B318           ; relocated play_speech_128k
 LOD_PTRS    EQU $5D10           ; lods_perp_car + lods_vehicles (5 words)
 
-DATA        EQU $0400           ; remap table (10 bytes) then expanded LOD tables
+DATA        EQU $0800           ; remap table (10 bytes) then expanded LOD tables
 
             ORG $0100
 
@@ -60,6 +74,9 @@ DATA        EQU $0400           ; remap table (10 bytes) then expanded LOD table
             JP hh_gate          ; $0118
             JP ahc_wrap         ; $011B
             JP mhc_wrap         ; $011E
+            JP shw              ; $0121
+            JP hx_tick          ; $0124
+            JP hz_src           ; $0127
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -336,15 +353,10 @@ rm_speed:   PUSH HL
 hz_step:    PUSH HL
             PUSH DE
             PUSH BC
-            LD A,IXl            ; slot index = (IX - HAZARDS) / 20
-            SUB HAZARDS & $FF
-            LD E,0
-hs_idx:     CP 20
-            JR C,hs_have
-            SUB 20
-            INC E
-            JR hs_idx
-hs_have:    LD D,0
+            CALL slot_idx       ; DE = slot index
+            LD A,(PHASE)
+            OR A
+            CALL NZ,lat_apply   ; spread the last tick's lane change
             LD HL,HZREM
             ADD HL,DE
             PUSH HL             ; -> this slot's remainder
@@ -366,17 +378,230 @@ hs_done:    POP DE
             POP HL
             RET
 
+; DE = (IX - HAZARDS) / 20
+slot_idx:   LD A,IXl
+            SUB HAZARDS & $FF
+            LD E,0
+si_loop:    CP 20
+            JR C,si_done
+            SUB 20
+            INC E
+            JR si_loop
+si_done:    LD D,0
+            RET
+
+; One frame's share of this hazard's lateral move (IX+5). In: DE = slot,
+; A = phase (1..K-1). Dropped if something else changed IX+5 meanwhile
+; (e.g. the slot was reused for a new car). Preserves DE.
+lat_apply:  LD B,A
+            LD HL,LAT_HLEFT
+            ADD HL,DE
+            LD A,(HL)
+            OR A
+            RET Z
+            LD HL,LAT_HEXP
+            ADD HL,DE
+            LD A,(IX+$05)
+            CP (HL)
+            JR NZ,la_drop
+            LD A,B
+            INC A
+            CP K
+            LD HL,LAT_HSTEP
+            ADD HL,DE
+            LD C,(HL)           ; step
+            JR NZ,la_add
+            LD HL,LAT_HLEFT     ; last frame of the tick: all that is left
+            ADD HL,DE
+            LD C,(HL)
+la_add:     LD HL,LAT_HLEFT
+            ADD HL,DE
+            LD A,(HL)
+            SUB C
+            LD (HL),A
+            LD A,(IX+$05)
+            ADD A,C
+            LD (IX+$05),A
+            LD HL,LAT_HEXP
+            ADD HL,DE
+            LD (HL),A
+            RET
+la_drop:    LD HL,LAT_HLEFT
+            ADD HL,DE
+            LD (HL),0
+            RET
+
 ; Replaces 'LD L,(IX+11) / LD H,(IX+12) / JP (HL)' at $AEC8: hazard hit
 ; handlers (AI, hits, lane changes) run once per original tick.
 hh_gate:    PUSH AF
             LD A,(PHASE)
             OR A
             JR NZ,hh_skip
+            LD A,(IX+$05)
+            LD (HH_OLD),A
             POP AF
             LD L,(IX+$0B)
             LD H,(IX+$0C)
-            JP (HL)
+            CALL jp_hl
+            ; spread the handler's lateral move over this tick's frames
+            PUSH AF             ; keep the handler's A/flags
+            CALL slot_idx       ; DE = slot
+            LD HL,LAT_HLEFT
+            ADD HL,DE
+            LD (HL),0
+            LD A,(HH_OLD)
+            LD C,A              ; C = old position
+            LD A,(IX+$05)
+            SUB C               ; A = signed change
+            JR Z,hh_done
+            LD L,A
+            LD H,0
+            BIT 7,A
+            JR Z,hh_pos
+            DEC H
+hh_pos:     PUSH DE
+            PUSH BC
+            XOR A
+            CALL div_k          ; L = floor(change / K)
+            POP BC
+            POP DE
+            LD B,L              ; B = step
+            LD HL,LAT_HSTEP
+            ADD HL,DE
+            LD (HL),B
+            LD A,(IX+$05)
+            SUB C
+            SUB B
+            LD HL,LAT_HLEFT     ; pending = change - step
+            ADD HL,DE
+            LD (HL),A
+            LD A,C
+            ADD A,B
+            LD (IX+$05),A       ; shown now: old + step
+            LD HL,LAT_HEXP
+            ADD HL,DE
+            LD (HL),A
+hh_done:    POP AF
+            RET
 hh_skip:    POP AF
+            RET
+jp_hl:      JP (HL)
+
+; scroll_horizon every frame. Its vertical part follows fast_counter (now
+; per frame). The horizontal part gets the scroll amount move_hero_car left
+; in A' on the tick frame, and steps on its own frame countdown (hx_tick).
+shw:        LD A,(PHASE)
+            OR A
+            JR NZ,shw_inj
+            EX AF,AF'
+            LD (SH_A),A
+            EX AF,AF'
+            JP SCROLL_HOR
+shw_inj:    LD A,(SH_A)
+            EX AF,AF'
+            JP SCROLL_HOR
+
+; Replaces 'LD HL,horizon_x_scroll / DEC (HL)' at $B86B; JR NZ follows.
+; Counts frames instead of ticks: reload is the table value (B) times K.
+; Out: Z to step the horizon now. Preserves BC.
+hx_tick:    LD HL,(HX_FINE)
+            LD A,H
+            OR L
+            JR Z,hx_step
+            DEC HL
+            LD (HX_FINE),HL
+            LD A,H
+            OR L
+            RET NZ
+hx_step:    PUSH BC
+            LD A,B
+            LD (HX_COUNT),A
+            LD L,B
+            LD H,0
+            LD D,H
+            LD E,L
+            LD B,K-1
+hx_mul:     ADD HL,DE
+            DJNZ hx_mul
+            LD (HX_FINE),HL
+            LD (HX_PERIOD),HL
+            LD A,(CURVATURE)    ; the step the game is about to apply:
+            OR A                ; table step C, negated for negative curvature
+            LD A,C
+            JP P,hx_sgn
+            NEG
+hx_sgn:     LD (HX_ASTEP),A
+            POP BC
+            XOR A               ; Z
+            RET
+
+; Replaces 'RRA / LD HL,$5B00 / JR NC / LD HL,$5C00' after 'LD A,shift' at $C7E7 in
+; draw_road. The game's horizon moves in 4px steps (shift 0..19 = 80px, two
+; copies 4px apart). Here the position is in pixels: 4*shift - 4, plus the
+; part of the next step already elapsed, drawn from one of 8 copies shifted
+; 0..7px. Out: HL = copy base, A = byte offset 0..9. Preserves BC, DE.
+hz_src:     PUSH BC
+            PUSH DE
+            LD A,(CURVATURE)
+            OR A
+            LD A,(HX_SUB)
+            JR Z,hz_have        ; straight road: hold the last offset
+            ; sub = 4*|step| * (period - fine) / period, signed like step
+            LD HL,(HX_PERIOD)
+            LD A,H
+            OR L
+            JR Z,hz_have
+            LD DE,(HX_FINE)
+            OR A
+            SBC HL,DE           ; elapsed
+            ADD HL,HL
+            ADD HL,HL           ; 4*elapsed
+            LD A,(HX_ASTEP)
+            BIT 7,A
+            JR Z,hz_abs
+            NEG
+hz_abs:     CP 2
+            JR C,hz_one
+            ADD HL,HL           ; |step| = 2: 8*elapsed
+hz_one:     LD DE,(HX_PERIOD)
+            LD C,0
+hz_div:     OR A
+            SBC HL,DE
+            JR C,hz_divd
+            INC C
+            JR hz_div
+hz_divd:    LD A,(HX_ASTEP)
+            BIT 7,A
+            LD A,C
+            JR Z,hz_pos
+            NEG
+hz_pos:     LD (HX_SUB),A
+hz_have:    LD C,A              ; C = signed pixel offset
+            LD A,(HZ_SHIFT)
+            ADD A,A
+            ADD A,A
+            ADD A,76            ; 4*shift - 4 (mod 80)
+            ADD A,C
+hz_mod:     CP 80               ; reduce into 0..79 (also handles negatives
+            JR C,hz_inrange     ; that wrapped above 175: add 80 instead)
+            CP 176
+            JR NC,hz_neg
+            SUB 80
+            JR hz_mod
+hz_neg:     ADD A,80
+            JR hz_mod
+hz_inrange: LD C,A
+            AND 7
+            ADD A,BACKDROPS >> 8
+            LD H,A
+            LD L,0
+            LD A,C
+            RRCA
+            RRCA
+            RRCA
+            AND $1F             ; byte offset
+            POP DE
+            POP BC
             RET
 
 ; animate_hero_car draws the car every frame but its state (speed and

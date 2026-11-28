@@ -101,7 +101,7 @@ midiendo con un simulador qué memoria escribe cada una:
 - **`move_hero_car`** se ejecuta una vez por tick, pero su cambio en
   `road_pos` (giro y empuje de las curvas) se reparte en los 5 frames. Al
   llegar el siguiente tick la posición es exactamente la original.
-- Las variables nuevas ocupan $7F8D-$7FB7, dentro de 115 bytes que el
+- Las variables nuevas ocupan $7F8D-$7FD1, dentro de 115 bytes que el
   desensamblado marca como no usados y que el juego no toca en una sesión
   completa registrada.
 
@@ -117,13 +117,38 @@ midiendo con un simulador qué memoria escribe cada una:
   por el sonido a 3,5 MHz (≈0,9 en total). Va justo; si un frame se pasa, ese
   paso dura 2 frames y no se rompe nada.
 
-**Aproximaciones conocidas:**
-- El horizonte (`scroll_horizon`), el helicóptero, las partículas de tierra y
-  los cambios de carril del tráfico siguen moviéndose a 10 Hz.
-- Las animaciones internas de algunas rutinas de dibujo (transiciones de
-  pantalla, restos al embestir al perseguido) avanzan en cada llamada y van
-  5 veces más rápidas.
-- La espera de la voz de inicio de fase ($8502) también se acorta.
+**Horizonte y tráfico suavizados:**
+- **Horizonte, parte horizontal.** El original mueve el fondo a saltos de
+  4 px: valor 0-19, con una copia normal y otra desplazada 4 px. Ahora
+  `scroll_horizon` se ejecuta en cada frame con su propia cuenta atrás en
+  frames (contador de 16 bits que sustituye al `DEC` de $B86E), y `draw_road`
+  dibuja el fondo desde una de 8 copias desplazadas 0-7 px. Las copias se
+  generan por fase en $3000-$37FF de la RAM extra, cada una en su página.
+  La posición en píxeles interpola entre pasos (parche en $C7E9; el
+  `LD A,x` de $C7E7 se conserva porque `scroll_horizon` escribe su operando).
+  Con desplazamiento fino 0, el dibujo coincide byte a byte con el original
+  (verificado para los 20 valores y las 24 filas). Medido: el fondo se mueve
+  en 240 frames de 1400, a saltos de 1 px, frente a 60 de 4 px.
+- **Horizonte, parte vertical.** Ya dependía de la distancia (`fast_counter`),
+  así que basta con ejecutarla en cada frame. Recibe en A' el valor que deja
+  `move_hero_car`, que se guarda en el frame del tick y se reinyecta en los
+  demás.
+- **Tráfico.** Los coches se deslizan de lado ±5 por tick cuando la carretera
+  pierde carriles; el perseguido, al cambiar de carril. Tras cada manejador,
+  el cambio del campo +5 (`horz_pos_on_road`) se reparte en los 5 frames. Si
+  otra rutina lo modifica entretanto (por ejemplo, el hueco se reutiliza para
+  otro coche), lo pendiente se descarta. Medido forzando un cambio de carril:
+  1 px por frame (148, 147, 146…) en lugar de 5 px cada 5 frames, con la misma
+  trayectoria.
+- Reloj, velocidad, distancia y puntuación siguen siendo idénticos a la
+  versión de 10 fps hasta el primer choque. Coste por frame: media 0,57,
+  máximo 0,68, sin contar el sonido.
+
+**Aproximaciones que quedan:**
+- El helicóptero y las partículas de tierra siguen a 10 Hz.
+- Algunas animaciones internas del dibujo (transiciones de pantalla, restos al
+  embestir) van 5 veces más rápidas.
+- La espera de la voz de inicio de fase ($8502) se acorta.
 
 Los choques con coches y escenario se comprueban solo en la fase 0, como en
 el original, pero sobre posiciones que ya no coinciden al píxel. Por eso las
