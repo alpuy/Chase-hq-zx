@@ -366,6 +366,14 @@ con la de la versión anterior, y se mantienen los 50 fps.
 Al cargar cada fase, `ldtramp` redirige los punteros de pieza de sus flujos y
 tablas de objetos a las piezas ampliadas, con una lista que genera la build.
 
+**Iconos de turbo.** `update_scoreboard` es lógica y se ejecuta una vez por
+tick original, pero además dibuja los iconos de turbo en el back buffer, que
+se redibuja en cada frame. Por eso, a 50 fps, los iconos solo aparecían en
+1 de cada 5 frames y parpadeaban. Ahora el stub de esa llamada ejecuta la
+rutina original en la fase 0 y, en los demás frames, `turbo_draw`, que dibuja
+los mismos iconos (el último con el fotograma de giro que eligió el juego)
+sin tocar el estado del juego.
+
 ## Riesgos pendientes de probar en una Next real o en un emulador
 
 Esto **no se ha probado en un emulador de Next**: compilar ZEsarUX en esta

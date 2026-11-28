@@ -91,8 +91,15 @@ def assemble_overlay(k, calls):
     src = open(os.path.join(HERE, 'overlay.asm')).read()
     stubs = ['ahc_list:'] + [f'            DEFW ${a:04X}' for a in AHC_STATE] + ['            DEFW 0']
     targets = sorted({t for site, t, n in calls if n in GATED})
+    scoreboard = {t for site, t, n in calls if n == 'update_scoreboard'}
     for t in targets:
-        stubs += [f'gs_{t:04X}:  CALL gate', f'            JP ${t:04X}']
+        if t in scoreboard:
+            # the scoreboard also draws the turbo icons into the back buffer,
+            # which is rebuilt every frame: redraw them on the other frames
+            stubs += [f'gs_{t:04X}:  LD A,(PHASE)', '            OR A',
+                      f'            JP Z,${t:04X}', '            JP turbo_draw']
+        else:
+            stubs += [f'gs_{t:04X}:  CALL gate', f'            JP ${t:04X}']
     src = src.replace('INCLUDE_STUBS', '\n'.join(stubs))
     with tempfile.TemporaryDirectory() as d:
         a = os.path.join(d, 'o.asm')

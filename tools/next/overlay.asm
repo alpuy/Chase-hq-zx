@@ -58,6 +58,7 @@ ORIGOFF     EQU $7FE6           ; (word) the game's own pair offset (was SMC at 
 FFRAC       EQU $7FEA           ; signed position between levels, 1/256 of a level
 SCR_PAIR    EQU $7FEB           ; 2 bytes: (offset, entry) built for the part being drawn
 WPM_SP      EQU $7FED           ; (word) SP saved by the wide masked plotters
+TD_LAST     EQU $7FEF           ; (word) turbo_draw: frame of the last icon
 SCN_C       EQU 2+2*30          ; part header: design centres
 SCN_SIGN    EQU SCN_C+30        ; then side sign, offset min, offset max
 SCN_PLIST   EQU DATA+10         ; (word) per-stage list of (address, new part) words
@@ -747,6 +748,77 @@ so_orig:    LD B,(HL)
             INC HL
             LD L,(HL)
             RET
+
+; Turbo icons: update_scoreboard (logic, once per original tick) draws them
+; into the back buffer, which is redrawn every frame, so on the other frames
+; they vanished. This draws them the same way (one 16x14 masked icon per boost
+; left, the last one in the spin frame the game last chose) without touching
+; the game's state. Preserves AF'.
+turbo_draw: LD A,($A170)        ; turbo boosts left
+            OR A
+            RET Z
+            LD C,A
+            EX AF,AF'
+            PUSH AF
+            LD HL,TURBO_BMP
+            LD A,($A24E)        ; boost running: the last icon spins
+            OR A
+            JR Z,td_go
+            LD A,($9E22)        ; the game's current spin frame (0..2)
+            OR A
+            JR Z,td_go
+            LD DE,56
+            LD B,A
+td_f:       ADD HL,DE
+            DJNZ td_f
+td_go:      LD (TD_LAST),HL
+            LD (WPM_SP),SP
+            LD A,$E1            ; back buffer column of the first icon
+td_icon:    LD SP,TURBO_BMP
+            DEC C
+            JR NZ,td_x
+            LD SP,(TD_LAST)
+td_x:       INC C
+            LD H,$FE
+            LD L,A
+            EX AF,AF'
+            LD B,14
+td_row:     POP DE
+            LD A,(HL)
+            AND E
+            OR D
+            LD (HL),A
+            INC L
+            POP DE
+            LD A,(HL)
+            AND E
+            OR D
+            LD (HL),A
+            DEC L
+            LD A,H
+            DEC H
+            AND $0F
+            JP NZ,td_n
+            LD A,H
+            ADD A,$10
+            LD H,A
+            LD A,L
+            SUB $20
+            LD L,A
+            JP NC,td_n
+            LD A,H
+            SUB $10
+            LD H,A
+td_n:       DJNZ td_row
+            EX AF,AF'
+            ADD A,2
+            DEC C
+            JR NZ,td_icon
+            LD SP,(WPM_SP)
+            POP AF
+            EX AF,AF'
+            RET
+TURBO_BMP   EQU $76F0
 
 ; ------------------------------------------------------- wide masked plotters
 ; The game's masked plotters (plot_masked_sprite $B716 and its flipped twin
