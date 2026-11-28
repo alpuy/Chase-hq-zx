@@ -86,6 +86,7 @@ def main():
     ap.add_argument('out')
     ap.add_argument('--labels', default='')
     ap.add_argument('--zoom', action='store_true', help='only the playfield, 3x')
+    ap.add_argument('--slow', type=int, default=1, help='slow motion: show each 50 Hz frame N times')
     ap.add_argument('--start', type=int, default=1150)
     ap.add_argument('--end', type=int, default=3050)
     ap.add_argument('--keys', default=DEFAULT_KEYS)
@@ -132,7 +133,8 @@ def main():
         frame[:head] = label
         frame[head:, :W] = panes[0]
         frame[head:, W + 8:] = panes[1]
-        ff.stdin.write(frame.tobytes())
+        for _ in range(args.slow):
+            ff.stdin.write(frame.tobytes())
     ff.stdin.close()
     ff.wait()
     print('wrote', args.out)
