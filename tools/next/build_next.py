@@ -26,7 +26,8 @@ from skoolkit.snapshot import Snapshot
 
 OVL_BANK_BASE = 8                 # 16K banks 8..13 = stages 1..6 (pages 16..27)
 OVL_PAGE_BASE = OVL_BANK_BASE * 2
-SCN_BANK_BASE = 14                # 16K banks 14..18: scenery page (first 8K) for stages 1..5
+SCN_BANK_BASE = 14                # scenery pages: 16K banks 14.. (SCN_PAGES_PER_STAGE pages per stage)
+SCN_PAGES_PER_STAGE = 4
 SCN_PAGE_BASE = SCN_BANK_BASE * 2
 SCN_ORG = 0x2000                  # mapped at $2000-$3FFF while roadside objects are drawn
 DATA = 0x0A00
@@ -40,7 +41,7 @@ JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
       'mhc_wrap': 0x011E, 'shw': 0x0121, 'hx_tick': 0x0124, 'hz_src': 0x0127,
       'bh_wrap': 0x012A, 'ds_wrap': 0x012D, 'sfx_ay': 0x0130,
       'str_q': 0x0133, 'part_off': 0x0136, 'obj_idx': 0x0139,
-      'ds_map': 0x013C}
+      'ds_map': 0x013C, 'part_sel': 0x013F}
 
 
 # ---------------------------------------------------------------- assembly
@@ -502,51 +503,60 @@ def build_overlay(code, mem, stage):
         raise SystemExit(f'stage {stage}: LOD data overlaps the backdrop copies')
     if blob_at + len(blob) > SCN_ORG:
         raise SystemExit(f'stage {stage}: car LOD data must end below ${SCN_ORG:04X}')
-    # scenery parts go in their own page, mapped at SCN_ORG while drawing
-    scn = bytearray(0x2000)
-    free = [[SCN_ORG, SCN_ORG + 0x2000]]
-    def alloc(n):
-        for r in free:
-            if r[1] - r[0] >= n:
-                a = r[0]
-                r[0] += n
-                return a
-        return None
-    # Every part gets an expanded header (continuous depth, centre anchoring);
-    # as many as fit also get generated in-between sprites. Sizes are measured
-    # with a dry run first so the cheap versions of the rest stay guaranteed.
+    # Scenery parts live in as many 8K scenery pages as needed, each mapped at
+    # SCN_ORG while its part is drawn. The game's part pointers are redirected
+    # to a directory here in the normal overlay: (page, real address) per part.
     parts = sorted(scenery_parts(mem).items())
     dry = lambda n: SCN_ORG
-    cheap = {p: len(expand_part(mem, p, dry, None, generate=False)[1]) for p, _ in parts}
+    gen = SCN_SPRITES != 'original'
+    size = {p: len(expand_part(mem, p, dry, None, generate=gen)[1]) for p, _ in parts}
+    pages = []          # [page number, bytearray, free start, shared cache]
+    first_page = SCN_PAGE_BASE + SCN_PAGES_PER_STAGE * (stage - 1)
     where = {}
-    shared = {}
-    upgraded = 0
-    for i, (part, sites) in enumerate(parts):
-        rest = sum(cheap[q] for q, _ in parts[i + 1:])
-        room = free[0][1] - free[0][0] - rest
-        trial_shared = dict(shared)
-        _, data = expand_part(mem, part, dry, trial_shared)
-        if SCN_SPRITES != 'original' and data is not None and len(data) <= room:
-            a, data = expand_part(mem, part, alloc, shared)
-            upgraded += 1
+    for part, sites in sorted(parts, key=lambda ps: -size[ps[0]]):
+        if size[part] > 0x2000:
+            raise SystemExit(f'stage {stage}: part ${part:04X} needs {size[part]} bytes, more than a page')
+        for pg in pages:
+            if 0x2000 - (pg[2] - SCN_ORG) >= size[part]:
+                break
         else:
-            a, data = expand_part(mem, part, alloc, None, generate=False)
+            if len(pages) == SCN_PAGES_PER_STAGE:
+                raise SystemExit(f'stage {stage}: scenery needs more than {SCN_PAGES_PER_STAGE} pages')
+            pg = [first_page + len(pages), bytearray(0x2000), SCN_ORG, {}]
+            pages.append(pg)
+        def alloc(n, pg=pg):
+            if 0x2000 - (pg[2] - SCN_ORG) < n:
+                return None
+            a = pg[2]
+            pg[2] += n
+            return a
+        a, data = expand_part(mem, part, alloc, pg[3], generate=gen)
         if a is None:
-            raise SystemExit(f'stage {stage}: no room for scenery part ${part:04X}')
-        scn[a - SCN_ORG:a - SCN_ORG + len(data)] = data
-        where[part] = a
-    patches = [(site, where[part]) for part, sites in parts for site in sites]
-    done, skipped = len(parts), len(parts) - upgraded
-    # the patch list is read at stage load, from the normal overlay
-    plist = blob_at + len(blob)
+            raise SystemExit(f'stage {stage}: scenery part ${part:04X} did not fit its page')
+        pg[1][a - SCN_ORG:a - SCN_ORG + len(data)] = data
+        where[part] = (pg[0], a)
+    # directory, then the patch list (read at stage load), in the normal overlay
+    dir_at = blob_at + len(blob)
+    dir_of = {}
+    for i, (part, _) in enumerate(parts):
+        page, a = where[part]
+        e = dir_at + 3 * i
+        ovl[e:e + 3] = bytes((page, a & 0xFF, a >> 8))
+        dir_of[part] = e
+    if dir_at + 3 * len(parts) > SCN_ORG:
+        raise SystemExit(f'stage {stage}: no room for the scenery directory below ${SCN_ORG:04X}')
+    patches = [(site, dir_of[part]) for part, sites in parts for site in sites]
+    # the patch list is only read at stage load, with the normal page mapped:
+    # it can go in the normal page's free $2000-$2FFF
+    plist = SCN_ORG
     if plist + 4 * len(patches) + 2 > BACKDROPS:
         raise SystemExit(f'stage {stage}: no room for the scenery patch list')
     for i, (site, a) in enumerate(patches):
         ovl[plist + 4 * i:plist + 4 * i + 4] = bytes((site & 0xFF, site >> 8, a & 0xFF, a >> 8))
     ovl[DATA + 10:DATA + 12] = bytes((plist & 0xFF, plist >> 8))
-    stats['scenery'] = {'parts': done, 'without_new_sprites': skipped, 'patches': len(patches),
-                        'free': sum(r[1] - r[0] for r in free)}
-    stats['_scn'] = scn
+    stats['scenery'] = {'parts': len(parts), 'pages': len(pages),
+                        'bytes': sum(pg[2] - SCN_ORG for pg in pages)}
+    stats['_scn'] = {pg[0]: pg[1] for pg in pages}
     # 8 copies of the backdrop (normal one at $5C00: 24 rows x 10 bytes),
     # rotated left by 0..7 px, each in its own page as draw_road needs
     for k in range(8):
@@ -624,6 +634,8 @@ def apply_patches(banks, lock):
     poke(banks, 0x91A2, bytes((0xE6, 0x7F)))                     # LD (ORIGOFF),DE
     assert peek(banks, 0x91BA, 1) == bytes((0x01,)) and peek(banks, 0x91BD, 1) == bytes((0x09,)), 'unexpected code at $91BA'
     poke(banks, 0x91BA, call(JT['part_off']) + bytes(1))
+    assert peek(banks, 0x91B6, 4) == bytes((0xEB, 0x5E, 0x23, 0x56)), 'unexpected code at $91B6'
+    poke(banks, 0x91B6, call(JT['part_sel']) + bytes(1))
     # speech at 28MHz: the per-sample DJNZ delay in play_speech_128k (source
     # $F38E, relocated to $8182 at start-up) goes from 19 to 256 iterations,
     # so the sample rate stays within ~1% of the original
@@ -758,9 +770,9 @@ def main():
         mem = sd.load_stage(args.z80, stage)[0] if stage <= 5 else None
         ovl, stats = build_overlay(code, mem, stage)
         extra[OVL_BANK_BASE + stage - 1] = ovl
-        scn = stats.pop('_scn', None)
-        if scn is not None:
-            extra[SCN_BANK_BASE + stage - 1] = bytes(scn) + bytes(0x2000)
+        for page, data in stats.pop('_scn', {}).items():
+            bank = extra.setdefault(page // 2, bytearray(0x4000))
+            bank[(page % 2) * 0x2000:(page % 2) * 0x2000 + 0x2000] = data
         summary['stages'][stage] = stats
     nex = os.path.join(args.out, 'ChaseHQ-Next.nex')
     write_nex(nex, banks, extra)

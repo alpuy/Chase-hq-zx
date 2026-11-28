@@ -268,8 +268,23 @@ los bordes. La separación respecto al borde de la carretera sigue esa misma
 escala, así que el objeto mantiene su forma y proporción en todos los tamaños.
 Otros modos: `original` (solo los dibujos del juego, con profundidad continua
 y anclado), `nearest` y `box` (intermedios desde el dibujo inmediatamente
-mayor). Las piezas que no caben en la página de escenario usan sus dibujos
-originales: 1 en la fase 1, 10 en la 2, 8 en la 3, 0 en la 4 y 9 en la 5.
+mayor).
+
+**Memoria: caben todas las piezas.** Cada fase dispone de hasta 4 páginas
+de escenario de 8 KB (bancos 14 en adelante). Las piezas se reparten entre
+ellas empezando por las más grandes, y los sprites compartidos se reutilizan
+dentro de cada página. Los punteros de pieza del juego apuntan a un
+directorio en la página fija de código (página, dirección real por pieza):
+- `part_sel` (gancho en $91B6, objetos estirables) y `obj_idx` (señales)
+  mapean en $2000-$3FFF la página de cada pieza antes de leerla. Cada pieza
+  se lee y se dibuja entera antes de pasar a la siguiente.
+- `ds_map` restaura la página normal al terminar.
+- La lista de punteros a redirigir al cargar la fase está en $2000 de la
+  página normal.
+
+Uso por fase: 8,5 KB (2 páginas), 10,8 KB (2), 16,9 KB (3), 6,7 KB (1) y
+14,6 KB (2). Comprobado en el simulador recorriendo las 5 fases con el modo de
+prueba del juego (tecla 2), sin errores gráficos.
 
 **Medido con la primera versión (`box`)** (1000 frames, fase 1):
 - cambios de tamaño cada 8,5 frames de mediana frente a 24, siempre de 1 px

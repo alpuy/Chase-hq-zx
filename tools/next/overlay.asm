@@ -120,6 +120,7 @@ DATA        EQU $0A00           ; remap table (10 bytes) then expanded LOD table
             JP part_off         ; $0136
             JP obj_idx          ; $0139
             JP ds_map           ; $013C
+            JP part_sel         ; $013F
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -292,13 +293,7 @@ ldtramp:    XOR A
             LD (MMU1_PG),A
             LD A,(WANTED)
             CP 6
-            JR C,lt_stage
-            XOR A               ; end screen: no scenery page, leave its data
-            LD (SCN_PG),A
-            RET
-lt_stage:   ADD A,A
-            ADD A,SCN_PAGE_BASE-2
-            LD (SCN_PG),A
+            RET NC              ; end screen: leave its data alone
             LD HL,DATA
             LD DE,LOD_PTRS
             LD BC,10
@@ -659,11 +654,38 @@ po_orig:    LD BC,(ORIGOFF)
 obj_idx:    LD A,D
             CP $40
             JR NC,oi_orig
+            CALL dir_map        ; DE = real part address, its page mapped
             JP calc_q
 oi_orig:    LD A,B
             CP 10
             RET C
             LD A,10
+            RET
+
+; Expanded parts are reached through a directory in this page: the game's
+; part pointer (below $4000) points at (scenery page, real address). Map that
+; page at $2000-$3FFF and return DE = the real address. Preserves BC, HL.
+dir_map:    PUSH HL
+            EX DE,HL
+            LD A,(HL)           ; page
+            CALL set_mmu1
+            INC HL
+            LD E,(HL)
+            INC HL
+            LD D,(HL)
+            POP HL
+            RET
+
+; Replaces 'EX DE,HL / LD E,(HL) / INC HL / LD D,(HL)' at $91B6 in the
+; stretchy object loop: DE = part pointer; out HL = part + 1, DE = its LOD
+; table, as before, with the part's page mapped first if it is expanded.
+part_sel:   LD A,D
+            CP $40
+            CALL C,dir_map
+            EX DE,HL
+            LD E,(HL)
+            INC HL
+            LD D,(HL)
             RET
 
 ; ---------------------------------------------------------------- objects
@@ -769,14 +791,12 @@ lo_loop:    PUSH BC
             LD A,SLOT3_PG
             CALL set_mmu3
             ; fall through
-; draw_scene_objects with this stage's scenery page (expanded roadside object
-; parts) in $2000-$3FFF; nothing outside the drawing reads those parts.
-ds_map:     LD A,(SCN_PG)
+; draw_scene_objects; expanded roadside object parts live in scenery pages
+; mapped at $2000-$3FFF one part at a time while drawing, so restore after.
+ds_map:     CALL DRAW_SCENE     ; (part_sel/obj_idx map each part's page)
+            LD A,(MMU1_PG)      ; then put this stage's normal page back
             OR A
-            JP Z,DRAW_SCENE
-            CALL set_mmu1
-            CALL DRAW_SCENE
-            LD A,(MMU1_PG)
+            RET Z
             ; fall through
 ; MMU1 (NextReg $51, $2000-$3FFF) = page A. Preserves BC, DE, HL.
 set_mmu1:   PUSH BC
