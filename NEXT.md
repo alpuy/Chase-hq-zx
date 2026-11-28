@@ -16,7 +16,7 @@ python3 tools/next/next_harness.py work/next/ChaseHQ-Next.nex out   # prueba sin
 
 | | 128K original | Next, fase 1 |
 |---|---|---|
-| CPU | 3,5 MHz | **28 MHz**; baja a 3,5 MHz solo para el sonido que depende del tiempo de CPU (*beeper* de `drive_sfx` y voces digitalizadas) |
+| CPU | 3,5 MHz | **28 MHz siempre**. Los efectos de *beeper* suenan en el segundo AY y las voces llevan el retardo por muestra escalado (ver fase 2) |
 | Coste de un tick | 4,9 frames de media, entre 4 y 7 | 0,6-0,9 frames |
 | Ritmo | 10,2 tick/s, irregular (tirones) | **10 tick/s exactos**: 5 frames por tick en 392 de 393 ticks |
 | Tamaños de coche (LOD) | 6 entradas, solo **4 tamaños distintos** (las profundidades 1-2, 3-4… comparten sprite y las entradas 3-4 y 5-6 repiten bitmap) | **11 tamaños**, uno por paso de profundidad; 7 son nuevos y se generan en la build |
@@ -64,7 +64,7 @@ mapa, tráfico, saltos, humo, animaciones e incluso el reloj (15 ticks = 1
 | 5 (por defecto) | 10 constantes | original |
 | 4 | 12,5 | ×1,25 |
 | 3 | 16,6 | ×1,7 |
-| 2 | ~22-25 | ×2,2-2,5. Aquí pesa el sonido a 3,5 MHz (~0,3 frames por tick) |
+| 2 | ~22-25 | ×2,2-2,5 |
 
 Medido con `next_harness.py`, que modela un frame de 28 MHz como 8 × 70 908 T.
 
@@ -114,7 +114,7 @@ midiendo con un simulador qué memoria escribe cada una:
   diverge cuando un choque ocurre en otro instante, pero los ritmos se
   mantienen (mismo reloj por segundo real y la misma distancia ±1%).
 - Coste por frame: 0,55-0,67 frames a 28 MHz, más ~0,3 en el frame de lógica
-  por el sonido a 3,5 MHz (≈0,9 en total). Va justo; si un frame se pasa, ese
+  por el sonido a 3,5 MHz (≈0,9 en total; esto se eliminó después, ver más abajo). Si un frame se pasa, ese
   paso dura 2 frames y no se rompe nada.
 
 **Horizonte y tráfico suavizados:**
@@ -238,7 +238,8 @@ raster emulados por mí. Hay que comprobar:
   MMU6/7;
 - el número de líneas del raster en el modo de vídeo usado. El algoritmo no
   depende de él, salvo en exigir una caída de más de 128 líneas;
-- el tono de los efectos de *beeper* y de las voces a 3,5 MHz.
+- el timbre de los efectos en el segundo AY y la frecuencia de muestreo de las voces a
+  28 MHz (el retardo puede necesitar ajuste si hay ciclos de espera).
 
 Para probarlo, abre `work/next/ChaseHQ-Next.nex` en CSpect o en ZEsarUX
 (máquina "ZX Spectrum Next/TBBlue"), o cópialo a la SD y lánzalo desde el
