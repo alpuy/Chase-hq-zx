@@ -85,6 +85,7 @@ def main():
     ap.add_argument('right')
     ap.add_argument('out')
     ap.add_argument('--labels', default='')
+    ap.add_argument('--zoom', action='store_true', help='only the playfield, 3x')
     ap.add_argument('--start', type=int, default=1150)
     ap.add_argument('--end', type=int, default=3050)
     ap.add_argument('--keys', default=DEFAULT_KEYS)
@@ -95,8 +96,10 @@ def main():
 
     sims = [load(args.left), load(args.right)]
 
-    W = (256 + 2 * BORDER) * 2
-    Hh = (192 + 2 * BORDER) * 2
+    if args.zoom:
+        W, Hh, scale = 256 * 3, 128 * 3, 3
+    else:
+        W, Hh, scale = (256 + 2 * BORDER) * 2, (192 + 2 * BORDER) * 2, 2
     head = 44
     ff = subprocess.Popen(['ffmpeg', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
                            '-s', f'{2 * W + 8}x{Hh + head}', '-r', '50', '-i', '-',
@@ -122,7 +125,9 @@ def main():
         for sim, tr, _ in sims:
             scr = sim.memory.banks[7][:6912] if tr.out7ffd & 8 else sim.memory.banks[5][:6912]
             img = render(scr, tr.outfe & 7, flash)
-            panes.append(img.repeat(2, 0).repeat(2, 1))
+            if args.zoom:
+                img = img[BORDER + 64:BORDER + 192, BORDER:BORDER + 256]
+            panes.append(img.repeat(scale, 0).repeat(scale, 1))
         frame = np.zeros((Hh + head, 2 * W + 8, 3), np.uint8)
         frame[:head] = label
         frame[head:, :W] = panes[0]

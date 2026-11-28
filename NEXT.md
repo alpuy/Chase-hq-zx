@@ -144,6 +144,35 @@ midiendo con un simulador qué memoria escribe cada una:
   versión de 10 fps hasta el primer choque. Coste por frame: media 0,57,
   máximo 0,68, sin contar el sonido.
 
+**Temblor lateral de los objetos:**
+- **Causa.** `build_curve_table` usa dos tablas de perspectiva
+  (`persp_x_scale_right` $E6B0 y `persp_x_delta_left` $E760, 8 × 22 bytes)
+  con una variante por cada octavo de casilla de carretera, elegida por los
+  3 bits altos de `fast_counter`. Sus redondeos no son coherentes entre
+  variantes: en una recta, el borde de la carretera en una fila fija se mueve
+  ±1-2 px de una variante a otra, y los objetos que se apoyan en él tiemblan.
+  A 10 fps no se notaba; a 50 fps sí.
+- **Corrección.** `tools/next/fix_perspective.py` ejecuta el propio código del
+  juego en el simulador, sobre una recta llana, en las 8 variantes y 3
+  posiciones laterales. Ajusta los bytes de esas tablas (descenso por
+  coordenadas, penalizando alejarse del original) para que los bordes
+  coincidan entre variantes. Resultado: 34 de 352 bytes cambiados, como mucho
+  ±3. La varianza del borde baja de 0,247 a 0,124 px² y los cambios de sentido
+  de la X de los objetos en 600 frames bajan de 188 a 61 (−68 %). Lo que queda
+  es redondeo entero (~0,35 px).
+- La tabla vertical (`persp_y_scale`) ya era monótona y continua entre
+  casillas, así que no se toca.
+- La partida sigue siendo idéntica a la versión de 10 fps hasta el primer
+  choque.
+
+```bash
+python3 tools/next/fix_perspective.py                # -> work/next/persp_fix.bin
+python3 tools/next/build_next.py --k 5 --persp-fix work/next/persp_fix.bin --out work/next50
+python3 tools/video.py work/A.nex work/B.nex cmp.mp4 --zoom   # área de juego ×3
+```
+
+Las tablas ajustadas se derivan de tu build y no se suben al repositorio.
+
 **Aproximaciones que quedan:**
 - El helicóptero y las partículas de tierra siguen a 10 Hz.
 - Algunas animaciones internas del dibujo (transiciones de pantalla, restos al

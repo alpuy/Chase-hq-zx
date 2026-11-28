@@ -382,6 +382,8 @@ def main():
     ap.add_argument('--z80', default=os.path.join(root, 'work/ChaseHQ/Speccy/build/ChaseHQ-128K.z80'))
     ap.add_argument('--out', default=os.path.join(root, 'work/next'))
     ap.add_argument('--lock', type=int, default=None, help='frames per step (default 5/K)')
+    ap.add_argument('--persp-fix', default=None,
+                    help='tuned perspective tables from fix_perspective.py (352 bytes)')
     ap.add_argument('--k', type=int, default=1,
                     help='phase 2: split each original tick into K frames (5 = 50 fps at original speed)')
     args = ap.parse_args()
@@ -398,6 +400,11 @@ def main():
     apply_patches(banks, args.lock)
     if args.k > 1:
         apply_phase2(banks, calls, syms)
+    if args.persp_fix:
+        fix = open(args.persp_fix, 'rb').read()
+        assert len(fix) == 352
+        poke(banks, 0xE6B0, fix[:176])   # persp_x_scale_right, 8 x 22
+        poke(banks, 0xE760, fix[176:])   # persp_x_delta_left, 8 x 22
 
     extra, summary = {}, {'k': args.k, 'lock': args.lock, 'code_bytes': len(code), 'stages': {}}
     for stage in range(1, 7):
