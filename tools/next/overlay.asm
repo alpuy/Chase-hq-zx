@@ -6,7 +6,8 @@
 ; from here is safe. Stage-specific data (LOD remap table, expanded LOD tables
 ; and generated bitmaps) follows at DATA.
 ;
-; The builder prepends EQUs for: OVL_PAGE_BASE.
+; The builder prepends EQUs for: OVL_PAGE_BASE, K (steps per original tick)
+; and includes the generated gate stubs (see build_next.py).
 
 ; Variables in 7 unused bytes of fixed RAM ($7F8D-$7F94).
 LOCKN       EQU $7F8D           ; frames per game tick (frame lock)
@@ -14,6 +15,19 @@ DFULL       EQU $7F8E           ; full-resolution hazard depth 0..10
 WRAPS       EQU $7F8F           ; frame wraps counted in this tick
 LINE0       EQU $7F90           ; (word) raster line where ticks start
 PREVLINE    EQU $7F92           ; (word) last raster line seen
+; Phase 2 (logic split into K steps per original tick). $7F8D-$7FFF (115 bytes)
+; is unused by the game: marked so in the disassembly and never accessed in a
+; full logged session.
+PHASE       EQU $7F94           ; 0..K-1; logic-only routines run when 0
+SPDREM      EQU $7F95           ; remainder of speed/K
+HZREM       EQU $7F96           ; 6 bytes: remainder of each hazard's rate/K
+AHC_BUF     EQU $7F9C           ; animate_hero_car state save area (23 bytes)
+LAT_STEP    EQU $7FB4           ; (word) road_pos change applied per frame
+LAT_LEFT    EQU $7FB6           ; (word) road_pos change still to apply
+ROAD_POS    EQU $A26C
+MOVE_HERO   EQU $B063
+SPEED       EQU $A24A
+HAZARDS     EQU $A188           ; 6 x 20 bytes
 
 NEXTREG_SEL EQU $243B
 CPU_SPEED   EQU $07             ; NextReg: 0=3.5MHz 1=7 2=14 3=28
@@ -26,7 +40,8 @@ DRIVE_SFX   EQU $8903
 LOAD_STAGE  EQU $8014
 WANTED      EQU $8007
 SMOKE_FRAME EQU $AFFC           ; operand of 'LD A,x' in draw_hazard_sprites
-PLAY_SPEECH EQU $8136           ; relocated play_speech_128k
+PLAY_SPEECH EQU $8136
+ANIMATE_HERO EQU $B318           ; relocated play_speech_128k
 LOD_PTRS    EQU $5D10           ; lods_perp_car + lods_vehicles (5 words)
 
 DATA        EQU $0400           ; remap table (10 bytes) then expanded LOD tables
@@ -40,6 +55,11 @@ DATA        EQU $0400           ; remap table (10 bytes) then expanded LOD table
             JP lodptr           ; $0109
             JP ldtramp          ; $010C
             JP speechwrap       ; $010F
+            JP rm_speed         ; $0112
+            JP hz_step          ; $0115
+            JP hh_gate          ; $0118
+            JP ahc_wrap         ; $011B
+            JP mhc_wrap         ; $011E
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -80,6 +100,31 @@ pp_loop:    CALL get_line
             OR A
             SBC HL,DE
             JR C,pp_loop
+            LD A,(PHASE)        ; next step of the original tick
+            INC A
+            CP K
+            JR C,pp_store
+            XOR A
+pp_store:   LD (PHASE),A
+            OR A
+            JR Z,pp_tick
+            ; between ticks: move road_pos one step towards where the last
+            ; tick put it (all of what is left on the last step)
+            LD HL,(LAT_STEP)
+            INC A
+            CP K
+            JR NZ,pp_lat
+            LD HL,(LAT_LEFT)
+pp_lat:     EX DE,HL
+            LD HL,(LAT_LEFT)
+            OR A
+            SBC HL,DE
+            LD (LAT_LEFT),HL
+            LD HL,(ROAD_POS)
+            ADD HL,DE
+            LD (ROAD_POS),HL
+            RET
+pp_tick:
             XOR A
             CALL set_speed      ; beeper effects in drive_sfx are CPU-timed
             CALL DRIVE_SFX
@@ -202,5 +247,175 @@ speechwrap: PUSH AF
             CALL set_speed
             POP AF
             RET
+
+
+; ---------------------------------------------------------------- phase 2
+; move_hero_car once per original tick; its change to road_pos (steering and
+; the curves' push) is shown spread over the K frames of that tick.
+mhc_wrap:   LD A,(PHASE)
+            OR A
+            RET NZ
+            LD HL,(LAT_LEFT)    ; finish any step still pending
+            LD DE,(ROAD_POS)
+            ADD HL,DE
+            LD (ROAD_POS),HL
+            PUSH HL
+            CALL MOVE_HERO
+            POP DE              ; DE = road_pos before
+            LD HL,(ROAD_POS)
+            OR A
+            SBC HL,DE           ; HL = change
+            PUSH DE
+            PUSH HL
+            XOR A
+            CALL div_k          ; HL = floor(change / K)
+            LD (LAT_STEP),HL
+            EX DE,HL
+            POP HL
+            OR A
+            SBC HL,DE
+            LD (LAT_LEFT),HL    ; change - step
+            POP HL
+            ADD HL,DE
+            LD (ROAD_POS),HL    ; before + step
+            RET
+
+; Gate for logic routines: stubs are "CALL gate / JP routine". On phase 0 we
+; return into the stub, which jumps to the routine; otherwise we drop the
+; stub's frame and return straight to ml_loop.
+gate:       PUSH AF
+            LD A,(PHASE)
+            OR A
+            JR Z,gate_run
+            POP AF
+            INC SP
+            INC SP
+            RET
+gate_run:   POP AF
+            RET
+
+; HL = (HL + 256*K + A) / K - 256, A = remainder: floor division for values in
+; -256*K..; used for both the speed (unsigned) and hazard rates (signed).
+; Clobbers B.
+div_k:      PUSH DE
+            LD E,A
+            LD D,0
+            ADD HL,DE
+            LD DE,256*K
+            ADD HL,DE
+            LD B,16
+            XOR A
+dk_loop:    ADD HL,HL
+            RLA
+            CP K
+            JR C,dk_skip
+            SUB K
+            INC L
+dk_skip:    DJNZ dk_loop
+            DEC H               ; remove the 256 bias
+            POP DE
+            RET
+
+; Replaces 'LD DE,(speed)' at $BE08 in read_map: the road advances by
+; speed/K per frame, with the remainder carried, so distance per second is
+; unchanged. Preserves HL (fast_counter pointer).
+rm_speed:   PUSH HL
+            PUSH BC
+            LD HL,(SPEED)
+            LD A,(SPDREM)
+            CALL div_k
+            LD (SPDREM),A
+            EX DE,HL
+            POP BC
+            POP HL
+            RET
+
+; Replaces $ADBE-$ADCC in advance_hazard: same arithmetic with the hazard's
+; approach rate (IX+14 whole, IX+13 fraction) divided by K. Out: C = whole
+; step; IX+4 updated. Preserves B, DE, HL.
+hz_step:    PUSH HL
+            PUSH DE
+            PUSH BC
+            LD A,IXl            ; slot index = (IX - HAZARDS) / 20
+            SUB HAZARDS & $FF
+            LD E,0
+hs_idx:     CP 20
+            JR C,hs_have
+            SUB 20
+            INC E
+            JR hs_idx
+hs_have:    LD D,0
+            LD HL,HZREM
+            ADD HL,DE
+            PUSH HL             ; -> this slot's remainder
+            LD A,(HL)
+            LD L,(IX+$0D)
+            LD H,(IX+$0E)
+            CALL div_k
+            EX (SP),HL
+            LD (HL),A
+            POP HL              ; HL = scaled rate
+            POP BC
+            LD C,H              ; whole units
+            LD A,(IX+$04)
+            SUB L
+            LD (IX+$04),A
+            JR NC,hs_done
+            INC C
+hs_done:    POP DE
+            POP HL
+            RET
+
+; Replaces 'LD L,(IX+11) / LD H,(IX+12) / JP (HL)' at $AEC8: hazard hit
+; handlers (AI, hits, lane changes) run once per original tick.
+hh_gate:    PUSH AF
+            LD A,(PHASE)
+            OR A
+            JR NZ,hh_skip
+            POP AF
+            LD L,(IX+$0B)
+            LD H,(IX+$0C)
+            JP (HL)
+hh_skip:    POP AF
+            RET
+
+; animate_hero_car draws the car every frame but its state (speed and
+; road_pos during crashes, turn speed, animation) advances once per original
+; tick: on other phases save and restore what it writes.
+ahc_wrap:   LD A,(PHASE)
+            OR A
+            JP Z,ANIMATE_HERO
+            LD HL,ahc_list
+            LD DE,AHC_BUF
+            CALL ahc_copy_out
+            CALL ANIMATE_HERO
+            LD HL,ahc_list
+            LD DE,AHC_BUF
+ahc_copy_in:
+            LD C,(HL)
+            INC HL
+            LD B,(HL)
+            INC HL
+            LD A,B
+            OR C
+            RET Z
+            LD A,(DE)
+            LD (BC),A
+            INC DE
+            JR ahc_copy_in
+ahc_copy_out:
+            LD C,(HL)
+            INC HL
+            LD B,(HL)
+            INC HL
+            LD A,B
+            OR C
+            RET Z
+            LD A,(BC)
+            LD (DE),A
+            INC DE
+            JR ahc_copy_out
+
+INCLUDE_STUBS
 
 code_end:

@@ -68,30 +68,66 @@ mapa, tráfico, saltos, humo, animaciones e incluso el reloj (15 ticks = 1
 
 Medido con `next_harness.py`, que modela un frame de 28 MHz como 8 × 70 908 T.
 
-**Fase 2: más fps a la velocidad original.** Hay que cambiar el paso de tiempo
-de la lógica, no la potencia. Ruta propuesta:
+## Fase 2: 50 fps a la velocidad original
 
-1. Introducir un "dt" de 1/k de tick y escalar con acumuladores fraccionarios
-   todo lo que se integra por tick:
-   - avance por el mapa (`read_map`, a partir de `speed` en $A24A, que se lee
-     en ~20 sitios);
-   - desplazamiento del horizonte por la curva (`move_hero_car` y
-     `scroll_horizon`);
-   - movimiento del tráfico (`advance_hazards`) y del helicóptero;
-   - aceleración y fuerzas de giro (`move_hero_car`);
-   - puntuación por velocidad (`speed_score`).
-2. Multiplicar por k todos los contadores medidos en ticks: el reloj
-   ($A17D/$A17E), `gear_lockout`, `boost`, `smoke`, la tabla de salto,
-   `idle_timer`, los retardos de aparición de tráfico ($5D1A-$5D1C), los
-   contadores de `cycle_counters` (`fast_counter` tiene 17 lectores), la
-   escritura del chatter, las transiciones y los golpes al perseguido.
-3. Validar con el arnés: misma secuencia de teclas en el original y en la
-   versión k = 2 debería dar la misma distancia recorrida y el mismo reloj por
-   segundo real.
+```bash
+python3 tools/next/build_next.py --k 5 --out work/next50     # -> 50 fps
+python3 tools/next/validate.py work/next/ChaseHQ-Next.nex work/next50/ChaseHQ-Next.nex
+python3 tools/video.py work/next/ChaseHQ-Next.nex work/next50/ChaseHQ-Next.nex fase2.mp4
+```
 
-Con k = 2 serían 20 fps reales y con k = 5, 50 fps; ambos caben en la CPU.
-Es trabajo de ingeniería inversa de varias sesiones; el port en C del mismo
-proyecto ayuda a localizar cada integrador.
+Con `--k 5`, cada tick original se reparte en 5 frames y el bucle avanza un
+paso por frame (bloqueo 1). Las 40 llamadas de `ml_loop` se clasificaron
+midiendo con un simulador qué memoria escribe cada una:
+
+- **Cada frame, escalado 1/K.** `read_map` avanza la carretera con
+  velocidad/K: se parchea `LD DE,(speed)` en $BE08 y el resto se acumula, así
+  que `fast_counter` (la fracción de casilla) también avanza suave.
+  `advance_hazard` mueve cada coche con su velocidad relativa/K (parche en
+  $ADBE, con el resto acumulado por coche). La comprobación de saltos sigue
+  leyendo la velocidad real.
+- **Cada frame, sin escalar.** Rutinas de dibujo que solo usan temporales y
+  tablas derivadas: `build_height_table`, `layout_road`, `draw_road`,
+  `layout_objects`, `prepare_tunnel`, `draw_scene_objects`, `transition` y
+  `send_playfield`.
+- **Una vez por tick original (fase 0).** Toda la lógica: teclado, reloj,
+  marchas y aceleración, aparición de tráfico, contadores, sirena y efectos,
+  horizonte, helicóptero, partículas, choques con el escenario, puntuación,
+  marcador, chatter y bifurcaciones. Además, los manejadores de cada coche
+  (IA, golpes) se filtran en $AEC8.
+- **`animate_hero_car`** dibuja el coche en cada frame. En los frames
+  intermedios se guardan y restauran los 23 bytes de estado que escribe:
+  velocidad y posición durante los trompos, giro y animación.
+- **`move_hero_car`** se ejecuta una vez por tick, pero su cambio en
+  `road_pos` (giro y empuje de las curvas) se reparte en los 5 frames. Al
+  llegar el siguiente tick la posición es exactamente la original.
+- Las variables nuevas ocupan $7F8D-$7FB7, dentro de 115 bytes que el
+  desensamblado marca como no usados y que el juego no toca en una sesión
+  completa registrada.
+
+**Resultados en el simulador:**
+- 1964 de 1965 pasos duran exactamente 1 frame.
+- En un vídeo de prueba, el área de juego cambia 48 veces por segundo frente
+  a 10 en la fase 1.
+- `validate.py` muestra reloj, velocidad, distancia y **puntuación idénticos**
+  a la fase 1 durante los primeros ~14 s de carrera. Después la partida
+  diverge cuando un choque ocurre en otro instante, pero los ritmos se
+  mantienen (mismo reloj por segundo real y la misma distancia ±1%).
+- Coste por frame: 0,55-0,67 frames a 28 MHz, más ~0,3 en el frame de lógica
+  por el sonido a 3,5 MHz (≈0,9 en total). Va justo; si un frame se pasa, ese
+  paso dura 2 frames y no se rompe nada.
+
+**Aproximaciones conocidas:**
+- El horizonte (`scroll_horizon`), el helicóptero, las partículas de tierra y
+  los cambios de carril del tráfico siguen moviéndose a 10 Hz.
+- Las animaciones internas de algunas rutinas de dibujo (transiciones de
+  pantalla, restos al embestir al perseguido) avanzan en cada llamada y van
+  5 veces más rápidas.
+- La espera de la voz de inicio de fase ($8502) también se acorta.
+
+Los choques con coches y escenario se comprueban solo en la fase 0, como en
+el original, pero sobre posiciones que ya no coinciden al píxel. Por eso las
+partidas divergen tras un choque.
 
 ## Riesgos pendientes de probar en una Next real o en un emulador
 

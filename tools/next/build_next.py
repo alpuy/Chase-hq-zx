@@ -31,23 +31,68 @@ BOOT = 0x7636                     # dead stage-1 spare space (also used by the M
 ENTRY_128K = 0xE816
 LOCKN, LINE0 = 0x7F8D, 0x7F90
 JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
-      'ldtramp': 0x010C, 'speechwrap': 0x010F}
+      'ldtramp': 0x010C, 'speechwrap': 0x010F, 'rm_speed': 0x0112,
+      'hz_step': 0x0115, 'hh_gate': 0x0118, 'ahc_wrap': 0x011B,
+      'mhc_wrap': 0x011E}
 
 
 # ---------------------------------------------------------------- assembly
-def assemble_overlay():
+# Phase 2: what each ml_loop call does when one original tick is split into
+# K frames. 'gate': logic, runs once per original tick (phase 0). Everything
+# else runs every frame: rendering from the current state, plus read_map and
+# advance_hazards whose motion is scaled by 1/K. animate_hero_car is wrapped
+# (state saved/restored off-tick) and move_hero_car's road_pos change is
+# spread over the K frames.
+GATED = {'keyscan', 'check_time_up', 'check_user_input', 'handle_perp_caught',
+         'spawn_cars', 'cycle_counters', 'sfx_hook',
+         'scroll_horizon', 'spawn_hazards', 'drive_helicopter',
+         'choose_dirt_and_stones', 'layout_dirt_and_stones', 'move_helicopter',
+         'check_scenery_collisions', 'speed_score', 'update_scoreboard',
+         'calc_overtake_bonus', 'drive_chatter', 'draw_smash_bar', 'exit_fork'}
+# Bytes animate_hero_car writes outside the screen/back buffer (measured with
+# a write-logging simulator over driving, collisions and crashes).
+AHC_STATE = [0x9511, 0x9512, 0x95D4, 0x95D5, 0xA237, 0xA238, 0xA23E, 0xA24A,
+             0xA24B, 0xA24D, 0xA250, 0xA251, 0xA26C, 0xA26D, 0xB326, 0xB357,
+             0xB358, 0xB385, 0xB3DC, 0xB720, 0xB721, 0xB792, 0xB793]
+
+
+def ml_calls(banks):
+    """[(site, target, name)] for the CALLs in ml_loop."""
+    sys.path.insert(0, os.path.join(HERE, '..'))
+    import harness
+    out = []
+    for ret, name in harness.CALLS:
+        site = ret - 3
+        op = peek(banks, site, 3)
+        assert op[0] == 0xCD, f'no CALL at ${site:04X}'
+        out.append((site, op[1] | op[2] << 8, name))
+    return out
+
+
+def assemble_overlay(k, calls):
     src = open(os.path.join(HERE, 'overlay.asm')).read()
+    stubs = ['ahc_list:'] + [f'            DEFW ${a:04X}' for a in AHC_STATE] + ['            DEFW 0']
+    targets = sorted({t for site, t, n in calls if n in GATED})
+    for t in targets:
+        stubs += [f'gs_{t:04X}:  CALL gate', f'            JP ${t:04X}']
+    src = src.replace('INCLUDE_STUBS', '\n'.join(stubs))
     with tempfile.TemporaryDirectory() as d:
         a = os.path.join(d, 'o.asm')
         b = os.path.join(d, 'o.bin')
-        open(a, 'w').write(f'OVL_PAGE_BASE EQU {OVL_PAGE_BASE}\n' + src)
-        r = subprocess.run(['pasmo', '--bin', a, b], capture_output=True, text=True)
+        y = os.path.join(d, 'o.sym')
+        open(a, 'w').write(f'OVL_PAGE_BASE EQU {OVL_PAGE_BASE}\nK EQU {k}\n' + src)
+        r = subprocess.run(['pasmo', '--bin', a, b, y], capture_output=True, text=True)
         if r.returncode:
             raise SystemExit('pasmo failed:\n' + r.stdout + r.stderr)
         code = open(b, 'rb').read()
+        syms = {}
+        for line in open(y):
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == 'EQU':
+                syms[parts[0].lower()] = int(parts[2].rstrip('H').lstrip('$'), 16)
     if 0x0100 + len(code) > DATA:
         raise SystemExit(f'overlay code too big: {len(code)} bytes')
-    return code
+    return code, syms
 
 
 # ---------------------------------------------------------------- LODs
@@ -255,6 +300,23 @@ def apply_patches(banks, lock):
     poke(banks, BOOT, b)
 
 
+def apply_phase2(banks, calls, syms):
+    assert peek(banks, 0xBE08, 4) == bytes((0xED, 0x5B, 0x4A, 0xA2)), 'unexpected code at $BE08'
+    assert peek(banks, 0xADBE, 3) == bytes((0xDD, 0x4E, 0x0E)), 'unexpected code at $ADBE'
+    assert peek(banks, 0xAEC8, 3) == bytes((0xDD, 0x6E, 0x0B)), 'unexpected code at $AEC8'
+    poke(banks, 0xBE08, call(JT['rm_speed']) + bytes(1))            # + NOP
+    poke(banks, 0xADBE, call(JT['hz_step']) + bytes((0x18, 0x0A)))  # JR $ADCD
+    poke(banks, 0xAEC8, bytes((0xC3, JT['hh_gate'] & 0xFF, JT['hh_gate'] >> 8)))
+    for site, target, name in calls:
+        if name in GATED:
+            poke(banks, site, call(syms[f'gs_{target:04x}']))
+        elif name == 'animate_hero_car':
+            poke(banks, site, call(JT['ahc_wrap']))
+        elif name == 'move_hero_car':
+            assert target == 0xB063
+            poke(banks, site, call(JT['mhc_wrap']))
+
+
 # ---------------------------------------------------------------- NEX
 def write_nex(path, banks, extra, sp=23550, pc=BOOT):
     present = {**{i: banks[i] for i in range(8)}, **extra}
@@ -296,16 +358,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--z80', default=os.path.join(root, 'work/ChaseHQ/Speccy/build/ChaseHQ-128K.z80'))
     ap.add_argument('--out', default=os.path.join(root, 'work/next'))
-    ap.add_argument('--lock', type=int, default=5, help='frames per game tick (5 = original speed)')
+    ap.add_argument('--lock', type=int, default=None, help='frames per step (default 5/K)')
+    ap.add_argument('--k', type=int, default=1,
+                    help='phase 2: split each original tick into K frames (5 = 50 fps at original speed)')
     args = ap.parse_args()
+    if args.lock is None:
+        args.lock = max(1, 5 // args.k)
     os.makedirs(args.out, exist_ok=True)
 
-    code = assemble_overlay()
     ram = Snapshot.get(args.z80).ram(-1)
     banks = [bytearray(ram[i * 0x4000:(i + 1) * 0x4000]) for i in range(8)]
+    calls = ml_calls(banks)
+    code, syms = assemble_overlay(args.k, calls)
+    for name, addr in JT.items():
+        assert syms.get(name) is not None
     apply_patches(banks, args.lock)
+    if args.k > 1:
+        apply_phase2(banks, calls, syms)
 
-    extra, summary = {}, {'lock': args.lock, 'code_bytes': len(code), 'stages': {}}
+    extra, summary = {}, {'k': args.k, 'lock': args.lock, 'code_bytes': len(code), 'stages': {}}
     for stage in range(1, 7):
         mem = sd.load_stage(args.z80, stage)[0] if stage <= 5 else None
         ovl, stats = build_overlay(code, mem, stage)

@@ -1,9 +1,9 @@
-"""Side-by-side race video: original 128K (3.5 MHz) vs the Next build.
+"""Side-by-side race video of two builds (each a 128K .z80 or a Next .nex).
 
 Both run headless in SkoolKit's simulator with the same key script, one
 video frame per 50 Hz frame, encoded with ffmpeg.
 
-usage: python3 video.py Z80 NEX OUT.mp4 [--start F] [--end F] [--keys ...]
+usage: python3 video.py LEFT RIGHT OUT.mp4 [--labels "left|right"] [--start F] [--end F]
 The output is a recording of the user's own build; keep it out of the repo.
 """
 import argparse, os, subprocess, sys
@@ -51,6 +51,26 @@ def render(scr, border, flash_on):
     return out
 
 
+def load(path):
+    if path.endswith('.nex'):
+        banks, sp, pc = read_nex(path)
+        pages = {}
+        for bk, d in banks.items():
+            pages[2 * bk], pages[2 * bk + 1] = bytes(d[:0x2000]), bytes(d[0x2000:])
+        sim = from_memory(CSimulator, Memory([bytearray(banks[i]) for i in range(8)], 0),
+                          {'PC': pc, 'SP': sp}, {'iff': 0, 'im': 1},
+                          {'frame_duration': NH.FD_35 * 8, 'int_active': 32 * 8,
+                           'fast_djnz': False, 'fast_ldir': False})
+        tr = NH.NextTracer(sim, pages)
+    else:
+        snap = Snapshot.get(path)
+        sim = from_snapshot(CSimulator, snap, config={'fast_djnz': False, 'fast_ldir': False})
+        sim.memory.out7ffd(snap.out7ffd)
+        tr = H.Tracer(sim, snap)
+    sim.set_tracer(tr)
+    return sim, tr, sim.registers[25]
+
+
 def keyboard(f):
     kb = [0] * 8
     for k in H.keys_for_frame(f):
@@ -61,9 +81,10 @@ def keyboard(f):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('z80')
-    ap.add_argument('nex')
+    ap.add_argument('left')
+    ap.add_argument('right')
     ap.add_argument('out')
+    ap.add_argument('--labels', default='')
     ap.add_argument('--start', type=int, default=1150)
     ap.add_argument('--end', type=int, default=3050)
     ap.add_argument('--keys', default=DEFAULT_KEYS)
@@ -72,24 +93,7 @@ def main():
         st, n, k = spec.split(':')
         H.SCRIPT.append((int(st), int(n), k))
 
-    # original 128K
-    snap = Snapshot.get(args.z80)
-    a = from_snapshot(CSimulator, snap, config={'fast_djnz': False, 'fast_ldir': False})
-    a.memory.out7ffd(snap.out7ffd)
-    ta = H.Tracer(a, snap)
-    a.set_tracer(ta)
-    # Next
-    banks, sp, pc = read_nex(args.nex)
-    pages = {}
-    for bk, d in banks.items():
-        pages[2 * bk], pages[2 * bk + 1] = bytes(d[:0x2000]), bytes(d[0x2000:])
-    b = from_memory(CSimulator, Memory([bytearray(banks[i]) for i in range(8)], 0),
-                    {'PC': pc, 'SP': sp}, {'iff': 0, 'im': 1},
-                    {'frame_duration': NH.FD_35 * 8, 'int_active': 32 * 8,
-                     'fast_djnz': False, 'fast_ldir': False})
-    tb = NH.NextTracer(b, pages)
-    b.set_tracer(tb)
-    sims = [(a, ta, a.registers[25]), (b, tb, b.registers[25])]
+    sims = [load(args.left), load(args.right)]
 
     W = (256 + 2 * BORDER) * 2
     Hh = (192 + 2 * BORDER) * 2
@@ -100,8 +104,9 @@ def main():
                           stdin=subprocess.PIPE)
     label = Image.new('RGB', (2 * W + 8, head), (20, 20, 20))
     d = ImageDraw.Draw(label)
-    d.text((12, 8), 'ZX Spectrum 128K original - 3.5 MHz, tick irregular (4-7 frames)', fill=(230, 230, 230))
-    d.text((W + 20, 8), 'ZX Spectrum Next - 28 MHz, 1 tick cada 5 frames, 11 tamanos de coche', fill=(230, 230, 230))
+    names = (args.labels.split('|') + ['', ''])[:2] if args.labels else [os.path.basename(args.left), os.path.basename(args.right)]
+    d.text((12, 8), names[0], fill=(230, 230, 230))
+    d.text((W + 20, 8), names[1], fill=(230, 230, 230))
     d.text((12, 26), 'misma secuencia de teclas; video a 50 fps (tiempo real)', fill=(150, 150, 150))
     label = np.asarray(label)
 

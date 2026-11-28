@@ -8,6 +8,6 @@ Herramientas para ensamblar, verificar y perfilar el desensamblado de
 - `tools/hotspots.py`: perfil por instrucción y bloque etiquetado.
 - `tools/video.py`: vídeo comparativo a 50 fps (128K original y Next lado a lado, misma secuencia de teclas). El vídeo contiene el juego: no lo subas al repo.
 - `ANALISIS.md`: resultados y propuestas para mejorar los fps y el escalado de sprites.
-- `NEXT.md` y `tools/next/`: versión para ZX Spectrum Next (28 MHz, ritmo fijo de frames, 11 tamaños de coche). `build_next.py` genera `work/next/ChaseHQ-Next.nex` y `next_harness.py` lo ejecuta sin pantalla emulando lo propio de la Next.
+- `NEXT.md` y `tools/next/`: versión para ZX Spectrum Next (28 MHz, ritmo fijo de frames, 11 tamaños de coche; con `--k 5`, 50 fps a la velocidad original). `validate.py` compara el progreso de dos builds. `build_next.py` genera `work/next/ChaseHQ-Next.nex` y `next_harness.py` lo ejecuta sin pantalla emulando lo propio de la Next.
 
 En este repositorio no hay nada del juego: la cinta y los binarios se descargan o generan en `work/`, que está en `.gitignore`.
