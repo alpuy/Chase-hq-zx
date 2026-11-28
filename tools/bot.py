@@ -31,7 +31,7 @@ FORK, FORK_SEEN, HAZARDS, N_SLOTS = 0xA269, 0xA265, 0xA188, 6
 OFF_ROAD = 0xA23E
 FORK_TAKEN = 0xA249         # 1: right branch
 FORK_LX, FORK_RX = 0xE8FE, 0xEDFC   # the branches' own x-positions (as $A4F6 reads)
-FORK_R_MID = int(os.environ.get('BOT_FORK_MID', 180))   # middle of the right branch
+FORK_R_MID = int(os.environ.get('BOT_FORK_MID', 170))   # middle of the right branch
 PERP_RANGE = 40             # perp this close: go after it
 LANE_X = {1: 85, 2: 38, 3: -36, 4: -84}   # lane -> offset from the middle
 LOOKAHEAD = 14              # hazard distance (road slots) worth steering for
@@ -148,7 +148,7 @@ def main():
     if args.zoom:
         W, Hh, s = 256 * 3, 128 * 3, 3
     else:
-        W, Hh, s = (256 + 2 * V.BORDER) * 3, (192 + 2 * V.BORDER) * 3, 3
+        W, Hh, s = (256 + 2 * V.BORDER) * 2, (192 + 2 * V.BORDER) * 2, 2
     head = 30
     ff = subprocess.Popen(['ffmpeg', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
                            '-s', f'{W}x{Hh + head}', '-r', '50', '-i', '-',
