@@ -68,6 +68,86 @@ def keys_for_frame(f):
     return [k for st, n, k in SCRIPT if st <= f < st + n]
 
 
+def profile(sim, tracer, frames, shots, outdir, extra_report=None):
+    """Run the scripted session and profile ml_loop ticks. Returns report lines."""
+    import statistics
+    mem = sim.memory
+    regs = sim.registers
+    fd = sim.frame_duration
+    t_start = regs[25]
+    ticks = []            # T-states per ml_loop iteration
+    per_call = collections.defaultdict(list)
+    stops = [ML_LOOP] + [a for a, _ in CALLS]
+    names = dict(CALLS)
+    last_loop_t = None
+    last_t = None
+    frame_shot = set()
+
+    pc = regs[24]
+    nxt = ML_LOOP
+    waited_since = regs[25]
+    while True:
+        t = regs[25]
+        frame = (t - t_start) // fd
+        if frame >= frames:
+            break
+        kb = [0] * 8
+        for k in keys_for_frame(frame):
+            r, b = KEYS[k]
+            kb[r] |= b
+        tracer.keyboard[:] = kb
+        for s in sorted(shots):
+            if frame >= s and s not in frame_shot:
+                frame_shot.add(s)
+                scr = bytes(mem.memory[1][:6912])
+                fn = os.path.join(outdir, f'f{s:05d}.scr')
+                open(fn, 'wb').write(scr)
+        target_t = t_start + (frame + 1) * fd
+        sc, ops = sim.trace(pc, nxt, 0, target_t, 1, None, None, None, None, None)
+        pc = regs[24]
+        now = regs[25]
+        if sc == 3:  # reached the stop address
+            if pc == ML_LOOP:
+                if last_loop_t is not None:
+                    ticks.append((frame, now - last_loop_t))
+                last_loop_t = now
+            elif last_t is not None:
+                per_call[names[pc]].append(now - last_t)
+            last_t = now
+            idx = stops.index(pc)
+            nxt = stops[(idx + 1) % len(stops)]
+            waited_since = now
+        elif now - waited_since > 8 * fd:
+            # left the game loop (pre-game screen, title...): resync
+            nxt = ML_LOOP
+            last_t = last_loop_t = None
+            waited_since = now
+    # report
+    out = []
+    if ticks:
+        ts = [t for f, t in ticks]
+        out.append(f'ml_loop iterations: {len(ts)}')
+        out.append(f'T-states/iter: mean {statistics.mean(ts):.0f}  median {statistics.median(ts):.0f}  min {min(ts)}  max {max(ts)}')
+        out.append(f'frame duration {fd} T  -> mean {statistics.mean(ts)/fd:.2f} frames/iter  -> {50*fd/statistics.mean(ts):.2f} fps (50Hz video)')
+        hist = collections.Counter(round(t / fd) for t in ts)
+        out.append('histogram (frames per tick): ' + ', '.join(f'{k}:{v}' for k, v in sorted(hist.items())))
+        tot = collections.Counter()
+        for n, v in per_call.items():
+            tot[n] = sum(v) / len(ts)
+        out.append('\nmean T-states per tick by routine (includes interrupt time that lands inside it):')
+        s = sum(tot.values())
+        for n, v in tot.most_common():
+            out.append(f'  {n:26s} {v:8.0f}  {100*v/s:5.1f}%')
+        open(os.path.join(outdir, 'ticks.csv'), 'w').write('\n'.join(f'{f},{t}' for f, t in ticks))
+    else:
+        out.append('no ml_loop iterations seen')
+    if extra_report:
+        out += extra_report(ticks)
+    print('\n'.join(out))
+    open(os.path.join(outdir, 'report.txt'), 'w').write('\n'.join(out) + '\n')
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('snapshot')
@@ -94,79 +174,7 @@ def main():
         mem[a] = v
     tracer = Tracer(sim, snap)
     sim.set_tracer(tracer)
-    regs = sim.registers
-    fd = sim.frame_duration
-    t_start = regs[25]
-
-    ticks = []            # T-states per ml_loop iteration
-    per_call = collections.defaultdict(list)
-    stops = [ML_LOOP] + [a for a, _ in CALLS]
-    names = dict(CALLS)
-    last_loop_t = None
-    last_t = None
-    frame_shot = set()
-
-    pc = regs[24]
-    nxt = ML_LOOP
-    waited_since = regs[25]
-    while True:
-        t = regs[25]
-        frame = (t - t_start) // fd
-        if frame >= args.frames:
-            break
-        kb = [0] * 8
-        for k in keys_for_frame(frame):
-            r, b = KEYS[k]
-            kb[r] |= b
-        tracer.keyboard[:] = kb
-        for s in sorted(shots):
-            if frame >= s and s not in frame_shot:
-                frame_shot.add(s)
-                scr = bytes(mem.memory[1][:6912])
-                fn = os.path.join(args.outdir, f'f{s:05d}.scr')
-                open(fn, 'wb').write(scr)
-        target_t = t_start + (frame + 1) * fd
-        sc, ops = sim.trace(pc, nxt, 0, target_t, 1, None, None, None, None, None)
-        pc = regs[24]
-        now = regs[25]
-        if sc == 3:  # reached the stop address
-            if pc == ML_LOOP:
-                if last_loop_t is not None:
-                    ticks.append((frame, now - last_loop_t))
-                last_loop_t = now
-            elif last_t is not None:
-                per_call[names[pc]].append(now - last_t)
-            last_t = now
-            idx = stops.index(pc)
-            nxt = stops[(idx + 1) % len(stops)]
-            waited_since = now
-        elif now - waited_since > 8 * fd:
-            # left the game loop (pre-game screen, title...): resync
-            nxt = ML_LOOP
-            last_t = last_loop_t = None
-            waited_since = now
-    # report
-    import statistics
-    out = []
-    if ticks:
-        ts = [t for f, t in ticks]
-        out.append(f'ml_loop iterations: {len(ts)}')
-        out.append(f'T-states/iter: mean {statistics.mean(ts):.0f}  median {statistics.median(ts):.0f}  min {min(ts)}  max {max(ts)}')
-        out.append(f'frame duration {fd} T  -> mean {statistics.mean(ts)/fd:.2f} frames/iter  -> {50*fd/statistics.mean(ts):.2f} fps (50Hz video)')
-        hist = collections.Counter(round(t / fd) for t in ts)
-        out.append('histogram (frames per tick): ' + ', '.join(f'{k}:{v}' for k, v in sorted(hist.items())))
-        tot = collections.Counter()
-        for n, v in per_call.items():
-            tot[n] = sum(v) / len(ts)
-        out.append('\nmean T-states per tick by routine (includes interrupt time that lands inside it):')
-        s = sum(tot.values())
-        for n, v in tot.most_common():
-            out.append(f'  {n:26s} {v:8.0f}  {100*v/s:5.1f}%')
-        open(os.path.join(args.outdir, 'ticks.csv'), 'w').write('\n'.join(f'{f},{t}' for f, t in ticks))
-    else:
-        out.append('no ml_loop iterations seen')
-    print('\n'.join(out))
-    open(os.path.join(args.outdir, 'report.txt'), 'w').write('\n'.join(out) + '\n')
+    profile(sim, tracer, args.frames, shots, args.outdir)
 
 
 if __name__ == '__main__':

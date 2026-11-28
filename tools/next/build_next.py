@@ -1,0 +1,327 @@
+"""Build a ZX Spectrum Next version of Chase H.Q. (128K) from the user's own build.
+
+  python3 build_next.py [--z80 work/.../ChaseHQ-128K.z80] [--out work/next] [--lock 5]
+
+What it does
+  * 28 MHz CPU (NextReg 7), dropping to 3.5 MHz only for CPU-timed sound
+    (beeper effects in drive_sfx and the sampled speech).
+  * Frame lock: one game tick every --lock frames. The game plays with
+    interrupts off, so frames are counted by polling the raster line
+    (NextReg $1E/$1F).
+  * 16K of RAM mapped over the ROM (MMU0/1) per stage holding the new code
+    and 11-entry LOD tables for the perp car and traffic, with generated
+    intermediate sprites, so each depth step gets its own size instead of
+    min(depth-1,10)>>1 (which in practice gave 4 distinct sizes).
+  * Writes ChaseHQ-Next.nex plus a JSON summary.
+
+Nothing from the game is stored in this repository: all graphics are read
+from (and generated into) the user's local build.
+"""
+import argparse, json, math, os, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import stagedata as sd
+from skoolkit.snapshot import Snapshot
+
+OVL_BANK_BASE = 8                 # 16K banks 8..13 = stages 1..6 (pages 16..27)
+OVL_PAGE_BASE = OVL_BANK_BASE * 2
+DATA = 0x0400
+BOOT = 0x7636                     # dead stage-1 spare space (also used by the Makefile)
+ENTRY_128K = 0xE816
+LOCKN, LINE0 = 0x7F8D, 0x7F90
+JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
+      'ldtramp': 0x010C, 'speechwrap': 0x010F}
+
+
+# ---------------------------------------------------------------- assembly
+def assemble_overlay():
+    src = open(os.path.join(HERE, 'overlay.asm')).read()
+    with tempfile.TemporaryDirectory() as d:
+        a = os.path.join(d, 'o.asm')
+        b = os.path.join(d, 'o.bin')
+        open(a, 'w').write(f'OVL_PAGE_BASE EQU {OVL_PAGE_BASE}\n' + src)
+        r = subprocess.run(['pasmo', '--bin', a, b], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit('pasmo failed:\n' + r.stdout + r.stderr)
+        code = open(b, 'rb').read()
+    if 0x0100 + len(code) > DATA:
+        raise SystemExit(f'overlay code too big: {len(code)} bytes')
+    return code
+
+
+# ---------------------------------------------------------------- LODs
+def scale(rows, src_w, src_h, dst_w, dst_h):
+    """Box-filter 1-bit (pixel, opaque) rows to dst size; returns rows."""
+    out = []
+    for ty in range(dst_h):
+        y0, y1 = ty * src_h / dst_h, (ty + 1) * src_h / dst_h
+        prow, orow = [], []
+        for tx in range(dst_w):
+            x0, x1 = tx * src_w / dst_w, (tx + 1) * src_w / dst_w
+            ink = opq = area = 0.0
+            for sy in range(int(y0), min(src_h, math.ceil(y1))):
+                wy = min(y1, sy + 1) - max(y0, sy)
+                px, op = rows[sy]
+                for sx in range(int(x0), min(src_w, math.ceil(x1))):
+                    w = wy * (min(x1, sx + 1) - max(x0, sx))
+                    area += w
+                    ink += w * px[sx]
+                    opq += w * op[sx]
+            prow.append(1 if ink / area >= 0.45 else 0)
+            orow.append(1 if opq / area >= 0.5 else 0)
+        out.append((prow, orow))
+    return out
+
+
+def encode_masked(rows, content_w, box_bytes, xoff):
+    data = bytearray()
+    for px, op in rows:
+        for bx in range(box_bytes):
+            mask = pix = 0
+            for b in range(8):
+                x = bx * 8 + b - xoff
+                p = o = 0
+                if 0 <= x < content_w:
+                    p, o = px[x], op[x]
+                pix = pix << 1 | p
+                mask = mask << 1 | (0 if (o or p) else 1)
+            data += bytes((mask, pix))
+    return data
+
+
+def target_heights(entries):
+    """Heights for depth 0..10. Original entries sit at even depths; repeated
+    bitmaps are not real anchors, so interpolate log(height) between the
+    distinct ones and extrapolate past the last."""
+    anchors = []
+    prev = None
+    for i, e in enumerate(entries):
+        if e['bmp'] != prev:
+            anchors.append((2 * i, e))
+        prev = e['bmp']
+    hs = []
+    for d in range(11):
+        exact = [e for ad, e in anchors if ad == d]
+        if exact:
+            hs.append((d, exact[0]['h'], exact[0]))
+            continue
+        before = [(ad, e) for ad, e in anchors if ad < d]
+        after = [(ad, e) for ad, e in anchors if ad > d]
+        (d0, e0) = before[-1]
+        if after:
+            (d1, e1) = after[0]
+        else:
+            (d1, e1) = (d0, e0)
+            (d0, e0) = before[-2] if len(before) > 1 else (d0 - 2, {'h': e0['h'] * 1.4})
+        t = (d - d0) / (d1 - d0)
+        h = math.exp(math.log(e0['h']) + t * (math.log(e1['h']) - math.log(e0['h'])))
+        hs.append((d, max(3, round(h)), None))
+    # keep it monotone non-increasing
+    out = []
+    last = 10 ** 9
+    for d, h, e in hs:
+        if e is None:
+            h = min(h, last)
+        out.append((d, h, e))
+        last = h
+    return out, anchors
+
+
+def expand_table(mem, table_addr, base_addr, blob):
+    """Return (11*7-byte table, stats). New bitmaps are appended to blob, which
+    starts at overlay address base_addr."""
+    entries = sd.read_lod_table(mem, table_addr)
+    plan, anchors = target_heights(entries)
+    table = bytearray()
+    sizes = []
+    for d, h, orig in plan:
+        if orig is not None:
+            table += orig['raw']
+            sizes.append((orig['w'] * 8, orig['h'], 'orig'))
+            continue
+        # reuse an anchor of the same height if rounding landed on one
+        same = [e for ad, e in anchors if e['h'] == h]
+        if same:
+            table += same[0]['raw']
+            sizes.append((same[0]['w'] * 8, h, 'orig'))
+            continue
+        src = [e for ad, e in anchors if ad < d][-1]
+        s = h / src['h']
+        rows = sd.decode(mem, src)
+        # crop to the columns that actually hold the car (ink, or opaque if masked)
+        cols = [x for x in range(src['w'] * 8)
+                if any(px[x] or (src['flags'] & 1 and op[x]) for px, op in rows)]
+        x0, x1 = (cols[0], cols[-1] + 1) if cols else (0, src['w'] * 8)
+        rows = [(px[x0:x1], op[x0:x1]) for px, op in rows]
+        sw = x1 - x0
+        dw = max(4, round(sw * s))
+        new = scale(rows, sw, src['h'], dw, h)
+        box = (dw + 4 + 7) // 8
+        xoff = (box * 8 - 4 - dw) // 2
+        bmp = encode_masked(new, dw, box, xoff)
+        pre = encode_masked(new, dw, box, xoff + 4)
+        a_bmp = base_addr + len(blob)
+        blob += bmp
+        a_pre = base_addr + len(blob)
+        blob += pre
+        table += bytes((box, 1, h, a_bmp & 0xFF, a_bmp >> 8, a_pre & 0xFF, a_pre >> 8))
+        sizes.append((dw, h, 'new'))
+    return table, sizes
+
+
+def build_overlay(code, mem, stage):
+    ovl = bytearray(0x4000)
+    ovl[0x0100:0x0100 + len(code)] = code
+    stats = {}
+    if mem is None:
+        return ovl, stats
+    ptrs = [mem[sd.LOD_PTRS + 2 * i] | mem[sd.LOD_PTRS + 2 * i + 1] << 8 for i in range(sd.N_LOD_PTRS)]
+    uniq = sorted(set(ptrs))
+    tables_at = DATA + 16
+    blob_at = tables_at + 77 * len(uniq)
+    blob = bytearray()
+    newaddr = {}
+    for i, p in enumerate(uniq):
+        t, sizes = expand_table(mem, p, blob_at, blob)
+        a = tables_at + 77 * i
+        ovl[a:a + 77] = t
+        newaddr[p] = a
+        stats[f'${p:04X}'] = sizes
+    if blob_at + len(blob) > 0x4000:
+        raise SystemExit(f'stage {stage}: overlay data too big')
+    ovl[blob_at:blob_at + len(blob)] = blob
+    remap = bytearray()
+    for p in ptrs:
+        remap += bytes((newaddr[p] & 0xFF, newaddr[p] >> 8))
+    ovl[DATA:DATA + 10] = remap
+    stats['bytes_used'] = blob_at + len(blob)
+    return ovl, stats
+
+
+# ---------------------------------------------------------------- patches
+def poke(banks, addr, data):
+    for i, b in enumerate(data):
+        a = addr + i
+        bank = {0x4000: 5, 0x8000: 2, 0xC000: 0}[a & 0xC000]
+        banks[bank][a & 0x3FFF] = b
+
+
+def peek(banks, addr, n):
+    bank = {0x4000: 5, 0x8000: 2, 0xC000: 0}[addr & 0xC000]
+    return bytes(banks[bank][(addr & 0x3FFF):(addr & 0x3FFF) + n])
+
+
+def call(a):
+    return bytes((0xCD, a & 0xFF, a >> 8))
+
+
+PATCHES = [
+    # (address, expected original bytes, new bytes, what)
+    (0x8401, call(0x8014), None, 'main_loop: load_stage -> ldtramp'),
+    (0x8414, call(0x8014), None, 'end screen: load_stage -> ldtramp'),
+    (0x8444, call(0x8903), None, 'ml_loop: drive_sfx -> pace (frame lock)'),
+    (0xAED5, None, None, 'draw_hazard_sprites: LOD depth -> lodsel'),
+    (0xAEF6, None, None, 'draw_hazard_sprites: LOD pointer -> lodptr'),
+    (0xE888, bytes((0xC3, 0x36, 0x81)), None, 'speech hook -> speechwrap'),
+]
+
+
+def apply_patches(banks, lock):
+    new = {
+        0x8401: call(JT['ldtramp']),
+        0x8414: call(JT['ldtramp']),
+        0x8444: call(JT['pace']),
+        0xAED5: call(JT['lodsel']) + bytes((0x18, 0x0F)),       # JR $AEE9
+        0xAEF6: call(JT['lodptr']) + bytes(4),                  # + 4 NOPs
+        0xE888: bytes((0xC3, JT['speechwrap'] & 0xFF, JT['speechwrap'] >> 8)),
+    }
+    # sanity-check the original code we are replacing
+    assert peek(banks, 0xAED5, 3) == bytes((0x3D, 0xFE, 0x0B)), 'unexpected code at $AED5'
+    assert peek(banks, 0xAEF6, 3) == bytes((0xDD, 0x66, 0x0A)), 'unexpected code at $AEF6'
+    for a, orig, _, _ in PATCHES:
+        if orig is not None:
+            assert peek(banks, a, len(orig)) == orig, f'unexpected bytes at ${a:04X}'
+        poke(banks, a, new[a])
+    # boot stub: DI; 28MHz; MMU0/1 = stage 1 overlay; frame vars; JP entry_128k
+    b = bytearray((0xF3, 0x01, 0x3B, 0x24))                   # DI; LD BC,$243B
+    for reg, val in ((0x07, 3), (0x50, OVL_PAGE_BASE), (0x51, OVL_PAGE_BASE + 1)):
+        b += bytes((0x3E, reg, 0xED, 0x79, 0x04,               # LD A,reg; OUT (C),A; INC B
+                    0x3E, val, 0xED, 0x79, 0x05))              # LD A,val; OUT (C),A; DEC B
+    b += bytes((0x21, 0, 0, 0x22, LINE0 & 0xFF, LINE0 >> 8))  # LD HL,0; LD (LINE0),HL
+    b += bytes((0x3E, lock, 0x32, LOCKN & 0xFF, LOCKN >> 8))   # LD A,lock; LD (LOCKN),A
+    b += bytes((0xC3, ENTRY_128K & 0xFF, ENTRY_128K >> 8))     # JP entry_128k
+    assert len(b) <= 0xBA
+    poke(banks, BOOT, b)
+
+
+# ---------------------------------------------------------------- NEX
+def write_nex(path, banks, extra, sp=23550, pc=BOOT):
+    present = {**{i: banks[i] for i in range(8)}, **extra}
+    h = bytearray(512)
+    h[0:4] = b'Next'
+    h[4:8] = b'V1.2'
+    h[8] = 0                         # 768K is enough (banks <= 47)
+    h[9] = len(present)
+    h[12:14] = sp.to_bytes(2, 'little')
+    h[14:16] = pc.to_bytes(2, 'little')
+    for i in present:
+        h[18 + i] = 1
+    h[135], h[136], h[137] = 2, 0, 0  # core >= 2.0.0
+    h[139] = 0                       # bank 0 at $C000
+    order = [5, 2, 0, 1, 3, 4, 6, 7] + list(range(8, 112))
+    with open(path, 'wb') as f:
+        f.write(h)
+        for i in order:
+            if i in present:
+                assert len(present[i]) == 0x4000
+                f.write(bytes(present[i]))
+
+
+def read_nex(path):
+    d = open(path, 'rb').read()
+    flags = d[18:130]
+    order = [5, 2, 0, 1, 3, 4, 6, 7] + list(range(8, 112))
+    banks, off = {}, 512
+    for i in order:
+        if flags[i]:
+            banks[i] = bytearray(d[off:off + 0x4000])
+            off += 0x4000
+    return banks, int.from_bytes(d[12:14], 'little'), int.from_bytes(d[14:16], 'little')
+
+
+# ---------------------------------------------------------------- main
+def main():
+    root = os.path.abspath(os.path.join(HERE, '..', '..'))
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--z80', default=os.path.join(root, 'work/ChaseHQ/Speccy/build/ChaseHQ-128K.z80'))
+    ap.add_argument('--out', default=os.path.join(root, 'work/next'))
+    ap.add_argument('--lock', type=int, default=5, help='frames per game tick (5 = original speed)')
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+
+    code = assemble_overlay()
+    ram = Snapshot.get(args.z80).ram(-1)
+    banks = [bytearray(ram[i * 0x4000:(i + 1) * 0x4000]) for i in range(8)]
+    apply_patches(banks, args.lock)
+
+    extra, summary = {}, {'lock': args.lock, 'code_bytes': len(code), 'stages': {}}
+    for stage in range(1, 7):
+        mem = sd.load_stage(args.z80, stage)[0] if stage <= 5 else None
+        ovl, stats = build_overlay(code, mem, stage)
+        extra[OVL_BANK_BASE + stage - 1] = ovl
+        summary['stages'][stage] = stats
+    nex = os.path.join(args.out, 'ChaseHQ-Next.nex')
+    write_nex(nex, banks, extra)
+    json.dump(summary, open(os.path.join(args.out, 'summary.json'), 'w'), indent=1)
+    print(f'wrote {nex} ({os.path.getsize(nex)} bytes); overlay code {len(code)} bytes')
+    for s, st in summary['stages'].items():
+        if st:
+            print(f' stage {s}: overlay used {st["bytes_used"]} / 16384 bytes')
+            for t, sizes in st.items():
+                if t.startswith('$'):
+                    print(f'   {t}: ' + ' '.join(f'{w}x{h}{"*" if k == "new" else ""}' for w, h, k in sizes))
+
+
+if __name__ == '__main__':
+    main()

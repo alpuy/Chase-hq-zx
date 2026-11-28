@@ -7,5 +7,6 @@ Herramientas para ensamblar, verificar y perfilar el desensamblado de
 - `tools/harness.py`: ejecuta el juego sin pantalla (simulador Z80 de SkoolKit), pulsa teclas según un guion, guarda capturas y mide los T-states por tick y por rutina (fps).
 - `tools/hotspots.py`: perfil por instrucción y bloque etiquetado.
 - `ANALISIS.md`: resultados y propuestas para mejorar los fps y el escalado de sprites.
+- `NEXT.md` y `tools/next/`: versión para ZX Spectrum Next (28 MHz, ritmo fijo de frames, 11 tamaños de coche). `build_next.py` genera `work/next/ChaseHQ-Next.nex` y `next_harness.py` lo ejecuta sin pantalla emulando lo propio de la Next.
 
 En este repositorio no hay nada del juego: la cinta y los binarios se descargan o generan en `work/`, que está en `.gitignore`.
