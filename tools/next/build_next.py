@@ -33,11 +33,12 @@ SCN_PAGE_BASE = SCRATCH_PAGE + 1
 SCN_PAGE_LAST = 95                # bank 47: the NEX stays in 768K mode
 SCN_COMPOSE = True     # stretchy objects drawn as one uniformly scaled sprite
 COMPS, COMP_PLACE = {}, {}
+PLOT_PX = 128         # widest masked sprite (wide plotters in the overlay)
 CAR_FROMNEAR = True   # vehicle sizes scaled from the nearest drawing...
 CAR_NEAR_MIN = 0.5    # ...down to this fraction of its height
 CODE_LEN = 0
 SCN_ORG = 0x2000                  # mapped at $2000-$3FFF while roadside objects are drawn
-DATA = 0x0A00
+DATA = 0x0D00
 BACKDROPS = 0x3000
 BOOT = 0x7636                     # dead stage-1 spare space (also used by the Makefile)
 ENTRY_128K = 0xE816
@@ -48,7 +49,9 @@ JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
       'mhc_wrap': 0x011E, 'shw': 0x0121, 'hx_tick': 0x0124, 'hz_src': 0x0127,
       'bh_wrap': 0x012A, 'ds_wrap': 0x012D, 'sfx_ay': 0x0130,
       'str_q': 0x0133, 'part_off': 0x0136, 'obj_idx': 0x0139,
-      'ds_map': 0x013C, 'part_sel': 0x013F, 'sgn_off': 0x0142}
+      'ds_map': 0x013C, 'part_sel': 0x013F, 'sgn_off': 0x0142,
+      'wpm_width': 0x0145, 'wpm_core': 0x0148, 'wpm_inv': 0x014B, 'wpm_rep': 0x014E,
+      'wpf_width': 0x0151, 'wpf_start': 0x0154}
 
 
 # ---------------------------------------------------------------- assembly
@@ -533,14 +536,13 @@ def comp_sizes(comp):
     for q in range(1, SCN_LEVELS + 1):
         dc = level_depth(q)
         # nearer than the composed depth the object keeps growing, as far as
-        # the masked plotter's 64 px allow (wider objects are drawn a bit
-        # smaller throughout their nearest levels)
-        sc = min(yscale(None, dc) / yscale(None, d0), 64 / W, 200 / Hh)
+        # the (widened) masked plotter allows
+        sc = min(yscale(None, dc) / yscale(None, d0), (PLOT_PX - 4) / W, 200 / Hh)
         h = max(2, round(Hh * sc))
         wq = max(1, round(W * sc))
         if (wq, h) not in seen:
             new = scale_nearest(comp['rows'], W, Hh, wq, h)[::-1]   # stored bottom first
-            if wq + 4 <= 64:
+            if wq + 4 <= PLOT_PX:
                 box = (wq + 4 + 7) // 8
                 xoff = (box * 8 - 4 - wq) // 2
                 bmp = encode_masked(new, wq, box, xoff)
@@ -669,7 +671,7 @@ def composites(mem):
                          else compose.compose_simple(mem, arg, side))
                 except Exception:
                     c = None
-                if not c or c['w'] > 96 or c['h'] > 200:
+                if not c or c['w'] > 160 or c['h'] > 200:
                     continue
                 out[key] = (c, [])
             out[key][1].append(e + 3)
@@ -864,6 +866,18 @@ def apply_patches(banks, lock):
     poke(banks, 0x91BA, call(JT['part_off']) + bytes(1))
     assert peek(banks, 0x91B6, 4) == bytes((0xEB, 0x5E, 0x23, 0x56)), 'unexpected code at $91B6'
     poke(banks, 0x91B6, call(JT['part_sel']) + bytes(1))
+    # masked plotters up to 16 bytes (128 px) wide
+    jp = lambda name: bytes((0xC3, JT[name] & 0xFF, JT[name] >> 8))
+    for a, code, name in ((0xB701, (0xDD, 0x21, 0x29, 0xB7), 'wpm_width'),
+                          (0xB7EF, (0xED, 0x73, 0x20, 0xB7), 'wpm_inv'),
+                          (0x9436, (0xDD, 0x21, 0x29, 0xB7), 'wpm_rep'),
+                          (0xB76C, (0x16, 0x00, 0x5F, 0x19), 'wpf_width'),
+                          (0xB770, (0xEB, 0xED, 0x73, 0x92), 'wpf_start')):
+        assert peek(banks, a, 4) == bytes(code), f'unexpected code at ${a:04X}'
+        poke(banks, a, jp(name))
+    assert peek(banks, 0x9469, 3) == call(0xB716) and peek(banks, 0x9476, 3) == bytes((0xC3, 0x16, 0xB7))
+    poke(banks, 0x9469, call(JT['wpm_core']))
+    poke(banks, 0x9476, jp('wpm_core'))
     for a in (0x928D, 0x92F6):
         assert peek(banks, a, 3) == bytes((0x46, 0x23, 0x6E)), f'unexpected code at ${a:04X}'
         poke(banks, a, call(JT['sgn_off']))

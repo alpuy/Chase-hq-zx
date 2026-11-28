@@ -57,6 +57,7 @@ FINEQ       EQU $7FE5           ; scenery level 1..30 for the object being drawn
 ORIGOFF     EQU $7FE6           ; (word) the game's own pair offset (was SMC at $91BB)
 FFRAC       EQU $7FEA           ; signed position between levels, 1/256 of a level
 SCR_PAIR    EQU $7FEB           ; 2 bytes: (offset, entry) built for the part being drawn
+WPM_SP      EQU $7FED           ; (word) SP saved by the wide masked plotters
 SCN_C       EQU 2+2*30          ; part header: design centres
 SCN_SIGN    EQU SCN_C+30        ; then side sign, offset min, offset max
 SCN_PLIST   EQU DATA+10         ; (word) per-stage list of (address, new part) words
@@ -94,7 +95,7 @@ PLAY_SPEECH EQU $8136
 ANIMATE_HERO EQU $B318           ; relocated play_speech_128k
 LOD_PTRS    EQU $5D10           ; lods_perp_car + lods_vehicles (5 words)
 
-DATA        EQU $0A00           ; remap table (10 bytes) then expanded LOD tables
+DATA        EQU $0D00           ; remap table (10 bytes) then expanded LOD tables
 
             ORG $0100
 
@@ -122,6 +123,12 @@ DATA        EQU $0A00           ; remap table (10 bytes) then expanded LOD table
             JP ds_map           ; $013C
             JP part_sel         ; $013F
             JP sgn_off          ; $0142
+            JP wpm_width        ; $0145
+            JP wpm_core         ; $0148
+            JP wpm_inv          ; $014B
+            JP wpm_rep          ; $014E
+            JP wpf_width        ; $0151
+            JP wpf_start        ; $0154
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -740,6 +747,159 @@ so_orig:    LD B,(HL)
             INC HL
             LD L,(HL)
             RET
+
+; ------------------------------------------------------- wide masked plotters
+; The game's masked plotters (plot_masked_sprite $B716 and its flipped twin
+; $B770) jump into an unrolled table of 8 load-mask-store steps, so a sprite
+; can be at most 8 bytes (64 px) wide. These are the same loops with 16 steps
+; (128 px), so the nearest roadside objects can keep growing. The game's
+; entries ($B701, $B7EF, $9436, $B76C, $B770) are redirected here; register
+; use is the same as theirs. SP is kept in RAM, not patched into the code.
+WPM_STEPS   EQU 16
+
+; = $B701 (plot_masked_sprite_by_width). In: A = width in bytes.
+wpm_width:  CALL wpm_ix
+            LD B,$0F
+            EXX
+            LD D,0
+; = $B716 (plot_masked_sprite)
+wpm_core:   LD (WPM_SP),SP
+            JR wpm_entry
+wpm_loop:   EXX
+            DJNZ wpm_next
+            LD SP,(WPM_SP)
+            RET
+wpm_next:   ADD HL,DE
+wpm_entry:  LD SP,HL
+            EXX
+            LD C,L
+            JP (IX)
+wpm_tab:    REPT WPM_STEPS
+            POP DE
+            LD A,(HL)
+            AND E
+            OR D
+            LD (HL),A
+            INC L
+            ENDM
+            LD L,C
+            LD A,H
+            DEC H
+            AND B
+            JP NZ,wpm_loop
+            LD A,L
+            SUB $20
+            LD L,A
+            JP C,wpm_loop
+            LD A,H
+            ADD A,$10
+            LD H,A
+            JP wpm_loop
+
+; IX = wpm_tab + (WPM_STEPS - A) * 6. Uses BC.
+wpm_ix:     LD IX,wpm_tab
+            CPL
+            ADD A,WPM_STEPS+1
+            ADD A,A
+            LD C,A
+            ADD A,A
+            ADD A,C
+            LD C,A
+            LD B,0
+            ADD IX,BC
+            RET
+
+; = $9436 (repeated rows): table pointer for the width, then back to the game
+wpm_rep:    CALL wpm_ix
+            JP $9446
+
+; = $B7EF (masked, bitmap consumed bottom row first)
+wpm_inv:    CALL wpm_ix
+            LD B,$0F
+            EXX
+            LD D,0
+            PUSH BC
+            PUSH HL
+            LD H,D
+            LD L,D
+            LD A,B              ; HL = (rows - 1) * stride
+            LD B,5
+            DEC A
+            RLA
+            RLA
+wi_mul:     RLA
+            JR NC,wi_n1
+            ADD HL,DE
+wi_n1:      ADD HL,HL
+            DJNZ wi_mul
+            RLA
+            JR NC,wi_n2
+            ADD HL,DE
+wi_n2:      POP BC
+            ADD HL,BC
+            POP BC
+            DEC D
+            LD A,E
+            NEG
+            LD E,A
+            LD (WPM_SP),SP
+            JP wpm_entry
+
+; = $B76C (plot_masked_sprite_flipped): A = width, HL = left edge
+wpf_width:  LD D,0
+            LD E,A
+            ADD HL,DE
+; = $B770: draws right to left through the flip table at $EFxx
+wpf_start:  EX DE,HL
+            LD (WPM_SP),SP
+            LD IX,wpf_tab
+            CPL
+            ADD A,WPM_STEPS+1
+            RLCA
+            RLCA
+            RLCA
+            LD C,A
+            LD B,0
+            ADD IX,BC
+            LD H,$EF
+            EXX
+            LD D,0
+            JR wpf_e
+wpf_l1:     EX AF,AF'
+            LD E,A
+wpf_l2:     EX AF,AF'
+            EXX
+            DJNZ wpf_n
+            LD SP,(WPM_SP)
+            RET
+wpf_n:      ADD HL,DE
+wpf_e:      LD SP,HL
+            EXX
+            LD A,E
+            EX AF,AF'
+            JP (IX)
+wpf_tab:    REPT WPM_STEPS
+            POP BC
+            LD L,C
+            LD A,(DE)
+            AND (HL)
+            LD L,B
+            OR (HL)
+            LD (DE),A
+            DEC E
+            ENDM
+            LD A,D
+            DEC D
+            AND $0F
+            JP NZ,wpf_l1
+            EX AF,AF'
+            SUB $20
+            LD E,A
+            JP C,wpf_l2
+            LD A,D
+            ADD A,$10
+            LD D,A
+            JP wpf_l2
 
 ; ---------------------------------------------------------------- objects
 ; Replaces 'CALL build_height_table' in ml_loop: first lay the road and the

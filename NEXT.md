@@ -286,10 +286,27 @@ con la fila de abajo primero, como los del juego. El dibujado de objetos baja
 del 22,5 % al 17,5 % del frame, porque es un sprite en vez de varios.
 
 Más cerca que la distancia de composición, el objeto sigue creciendo con la
-perspectiva, como hacía el original al estirarse. El límite es el plotter con
-máscara, de 64 px de ancho como máximo. Un objeto más ancho, como el de 72 px
-de las fases 2 y 5, se dibuja un poco más pequeño solo en los niveles más
-cercanos. Así todos los objetos estirables del juego quedan compuestos.
+perspectiva, como hacía el original al estirarse. Así todos los objetos
+estirables del juego quedan compuestos.
+
+**Plotters con máscara de hasta 128 px.** Las rutinas de dibujo con máscara
+del juego (`plot_masked_sprite` $B716 y su versión espejada $B770) saltan a
+una tabla desenrollada de 8 pasos, uno por byte de ancho, así que un sprite no
+podía pasar de 64 px. En la página fija hay ahora copias de esas rutinas con
+tablas de 16 pasos (128 px): `wpm_core`, `wpf_start` y sus variantes. Las
+entradas del juego se redirigen a ellas:
+- $B701 → `wpm_width` (por ancho);
+- $B7EF → `wpm_inv` (filas al revés);
+- $9436 → `wpm_rep`, y las llamadas de $9469/$9476 → `wpm_core` (filas
+  repetidas);
+- $B76C y $B770 → `wpf_width` y `wpf_start` (espejado).
+
+Los registros se usan igual que en las rutinas originales. El SP se guarda en
+RAM ($7FED) en vez de en el propio código, para que la página fija no se
+modifique. `DATA` pasa a $0D00 para hacer sitio. Con esto, el árbol de la
+fase 1 llega a unos 81 px en los dos niveles más cercanos, y el objeto de
+72 px de las fases 2 y 5 ya no se reduce. El trabajo máximo por frame en
+carrera sube como mucho a 0,945 (fase 4).
 
 **Señales y otros objetos simples** (rutinas $9278/$92E1): antes no se
 ampliaban, porque sus pares apuntan al byte de ancho de la entrada y no al de
@@ -311,8 +328,8 @@ se dibujan dentro de `draw_scene_objects`, `ds_map` restaura la página normal
 al final. Esto libera unos 5 KB por fase en la página fija.
 
 **Rendimiento medido** (simulador, recorriendo las 5 fases): durante la
-carrera, el trabajo máximo por frame es de 0,82 en la fase 1, 0,85 en la 2,
-0,91 en la 3, 0,94 en la 4 y 0,85 en la 5, sin ningún frame pasado. Solo el
+carrera, el trabajo máximo por frame es de 0,84 en la fase 1, 0,86 en la 2,
+0,92 en la 3, 0,945 en la 4 y 0,85 en la 5, sin ningún frame pasado. Solo el
 primer frame tras cargar cada fase llega a 1,00-1,02, por el efecto de
 transición de entrada. El bloqueo de frames lo absorbe en el siguiente.
 
@@ -323,7 +340,7 @@ derecho y entre fases. Un objeto que no cabe en una página se reparte por
 tramos de niveles consecutivos. Su entrada de directorio lleva la página 0 y
 apunta a una lista (último nivel, página, dirección), y `dir_map` elige el
 tramo con el nivel fino (`FINEQ`) ya calculado. Con objetos, señales y
-coches, el total es de 335 KB en 44 de las 67 páginas disponibles. La página auxiliar de `SCRATCH_PG` pasa de la 40 a la 28, reservada:
+coches, el total es de 394 KB en 53 de las 67 páginas disponibles. La página auxiliar de `SCRATCH_PG` pasa de la 40 a la 28, reservada:
 antes caía dentro de las páginas de escenario de la fase 3 y podía pisarlas.
 
 Los punteros de pieza del juego apuntan a un directorio en la página fija de
