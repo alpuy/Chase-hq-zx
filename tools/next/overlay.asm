@@ -38,6 +38,23 @@ HX_SUB      EQU $7FD1           ; last sub-step pixel offset (kept on straights)
 CURVATURE   EQU $A25C           ; current_curvature (signed)
 HZ_SHIFT    EQU $C7E8           ; operand of 'LD A,x': horizon shift 0..19
 BACKDROPS   EQU $3000           ; 8 copies of the stage backdrop, shifted 0..7 px, one per page
+; Roadside objects: their x comes from a phase-0 (slot-aligned) layout
+; interpolated by fast_counter, instead of the 8 phase tables whose rounding
+; disagrees from phase to phase.
+OP_SAVE     EQU $7FD2           ; 7 bytes: fast_counter, $E34B-$E34D, $A16D, $A267-$A268
+OP_RB       EQU $7FD9           ; road_buffer_offset when the phase-0 pairs were taken
+OP_VALID    EQU $7FDA           ; non-zero once they exist (cleared on stage load)
+BEEPED      EQU $7FDB           ; a 3.5MHz beeper effect ran this frame
+ROADBUF_OFS EQU $A240
+DRAW_SCENE  EQU $8F5F
+FAST_COUNT  EQU $A23F
+PAIRS       EQU $EAB0           ; layout_objects' 20 (x, x) pairs, nearest slot last
+PAIRS_LEN   EQU 80
+SCRATCH_PG  EQU 40              ; spare 8K Next page mapped at $6000 while copying
+SLOT3_PG    EQU 11              ; normal page in slot 3 ($6000-$7FFF): bank 5 upper half
+BUILD_HGT   EQU $CD3A
+LAYOUT_ROAD EQU $B9F4
+LAYOUT_OBJ  EQU $A579
 SCROLL_HOR  EQU $B848
 MOVE_HERO   EQU $B063
 SPEED       EQU $A24A
@@ -77,6 +94,9 @@ DATA        EQU $0800           ; remap table (10 bytes) then expanded LOD table
             JP shw              ; $0121
             JP hx_tick          ; $0124
             JP hz_src           ; $0127
+            JP bh_wrap          ; $012A
+            JP ds_wrap          ; $012D
+            JP sfx_slow         ; $0130
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -142,11 +162,8 @@ pp_lat:     EX DE,HL
             LD (ROAD_POS),HL
             RET
 pp_tick:
-            XOR A
-            CALL set_speed      ; beeper effects in drive_sfx are CPU-timed
-            CALL DRIVE_SFX
-            LD A,3
-            ; fall through
+            JP DRIVE_SFX        ; at 28MHz: only its beeper effects need
+                                ; 3.5MHz, see sfx_slow
 ; Set the CPU speed to A (NextReg 7). Preserves BC.
 set_speed:  PUSH BC
             LD BC,NEXTREG_SEL
@@ -228,7 +245,9 @@ lp_orig:    ADD HL,DE
 
 ; Replaces both 'CALL load_stage' in main_loop: load, switch the overlay to
 ; this stage's pages, and point the vehicle LOD pointers at the 11-entry tables.
-ldtramp:    CALL LOAD_STAGE
+ldtramp:    XOR A
+            LD (OP_VALID),A
+            CALL LOAD_STAGE
             LD A,(WANTED)
             ADD A,A
             ADD A,OVL_PAGE_BASE-2
@@ -265,6 +284,174 @@ speechwrap: PUSH AF
             POP AF
             RET
 
+
+; Replaces the dispatch at $8937-$893B in drive_sfx ('LD A,(HL) / INC HL /
+; LD H,(HL) / LD L,A / JP (HL)'): the effect routines (cornering squeal,
+; thud, bip...) are beeper loops timed by the CPU, so run them at 3.5MHz.
+; The engine and siren (AY) before it stay at 28MHz. DE = effect argument.
+sfx_slow:   LD A,1
+            LD (BEEPED),A
+            LD A,(HL)
+            INC HL
+            LD H,(HL)
+            LD L,A
+            XOR A
+            CALL set_speed
+            CALL jp_hl
+            LD A,3
+            JP set_speed
+
+; ---------------------------------------------------------------- objects
+; Replaces 'CALL build_height_table' in ml_loop: first lay the road and the
+; objects out once more at fast_counter phase 0 and keep the object pairs in
+; a scratch page, then restore what that pass changed and do the real one.
+bh_wrap:    LD A,(BEEPED)       ; a beeper effect already took ~0.3 frame:
+            OR A                ; skip the extra pass, reuse the last pairs
+            JR Z,bh_pass
+            XOR A
+            LD (BEEPED),A
+            JP BUILD_HGT
+bh_pass:    LD A,(FAST_COUNT)
+            LD (OP_SAVE),A
+            LD HL,($E34B)
+            LD (OP_SAVE+1),HL
+            LD A,($E34D)
+            LD (OP_SAVE+3),A
+            LD A,($A16D)
+            LD (OP_SAVE+4),A
+            LD HL,($A267)
+            LD (OP_SAVE+5),HL
+            XOR A
+            LD (FAST_COUNT),A
+            CALL BUILD_HGT
+            CALL LAYOUT_ROAD
+            CALL LAYOUT_OBJ
+            LD A,SCRATCH_PG
+            CALL set_mmu3
+            LD HL,PAIRS
+            LD DE,$6000
+            LD BC,PAIRS_LEN
+            LDIR
+            LD A,SLOT3_PG
+            CALL set_mmu3
+            LD A,(ROADBUF_OFS)
+            LD (OP_RB),A
+            LD A,1
+            LD (OP_VALID),A
+            LD A,(OP_SAVE)
+            LD (FAST_COUNT),A
+            LD HL,(OP_SAVE+1)
+            LD ($E34B),HL
+            LD A,(OP_SAVE+3)
+            LD ($E34D),A
+            LD A,(OP_SAVE+4)
+            LD ($A16D),A
+            LD HL,(OP_SAVE+5)
+            LD ($A267),HL
+            JP BUILD_HGT
+
+; Replaces 'CALL draw_scene_objects' (so collision checks still see the
+; game's own pairs): set each pair to phase0[k] + (phase0[k-1] - phase0[k]) *
+; fast_counter / 256, so an object slides continuously from one slot position
+; to the next. The phase-0 pairs may be up to 2 slots old: shift by the
+; road_buffer_offset change since they were taken.
+ds_wrap:    LD A,(OP_VALID)
+            OR A
+            JP Z,DRAW_SCENE
+            LD A,(OP_RB)
+            LD B,A
+            LD A,(ROADBUF_OFS)
+            SUB B               ; d = slots advanced since
+            CP 3
+            JP NC,DRAW_SCENE
+            LD B,38             ; words to do: 38, or 36 when d = 2
+            CP 2
+            JR NZ,ds_cnt
+            LD B,36
+ds_cnt:     ADD A,A
+            ADD A,A
+            LD E,A              ; 4d: first destination byte offset
+            LD D,0
+            LD IX,PAIRS
+            ADD IX,DE
+            LD A,(FAST_COUNT)
+            LD C,A              ; C = fraction (kept while the scratch page is in)
+            LD A,SCRATCH_PG
+            CALL set_mmu3
+            LD HL,$6000         ; phase-0 copy, aligned with IX
+lo_loop:    PUSH BC
+            LD E,(HL)           ; DE = this slot's phase-0 value
+            INC HL
+            LD D,(HL)
+            INC HL
+            PUSH HL
+            INC HL
+            INC HL
+            LD A,(HL)           ; HL = nearer slot's value (4 bytes on)
+            INC HL
+            LD H,(HL)
+            LD L,A
+            OR A
+            SBC HL,DE           ; HL = nearer - this
+            CALL mul_frac       ; HL = HL * C / 256 (signed)
+            ADD HL,DE
+            LD (IX+0),L
+            LD (IX+1),H
+            INC IX
+            INC IX
+            POP HL
+            POP BC
+            DJNZ lo_loop
+            LD A,SLOT3_PG
+            CALL set_mmu3
+            JP DRAW_SCENE
+
+; HL = HL * C / 256, HL signed, C unsigned. Clobbers A, B. Preserves C, DE.
+mul_frac:   PUSH DE
+            LD A,H
+            PUSH AF             ; sign
+            BIT 7,H
+            JR Z,mf_pos
+            XOR A
+            SUB L
+            LD L,A
+            SBC A,A
+            SUB H
+            LD H,A
+mf_pos:     EX DE,HL            ; DE = |value|
+            LD HL,0
+            LD B,8
+            LD A,C
+mf_loop:    ADD HL,HL
+            RLA
+            JR NC,mf_skip
+            ADD HL,DE
+mf_skip:    DJNZ mf_loop
+            LD L,H              ; / 256
+            LD H,0
+            POP AF
+            BIT 7,A
+            JR Z,mf_done
+            XOR A
+            SUB L
+            LD L,A
+            SBC A,A
+            SUB H
+            LD H,A
+mf_done:    POP DE
+            RET
+
+; MMU3 (NextReg $53, $6000-$7FFF) = page A. Preserves BC, DE, HL.
+set_mmu3:   PUSH BC
+            LD BC,NEXTREG_SEL
+            PUSH AF
+            LD A,$53
+            OUT (C),A
+            INC B
+            POP AF
+            OUT (C),A
+            POP BC
+            RET
 
 ; ---------------------------------------------------------------- phase 2
 ; move_hero_car once per original tick; its change to road_pos (steering and

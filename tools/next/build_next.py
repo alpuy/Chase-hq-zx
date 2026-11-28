@@ -34,7 +34,8 @@ LOCKN, LINE0 = 0x7F8D, 0x7F90
 JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
       'ldtramp': 0x010C, 'speechwrap': 0x010F, 'rm_speed': 0x0112,
       'hz_step': 0x0115, 'hh_gate': 0x0118, 'ahc_wrap': 0x011B,
-      'mhc_wrap': 0x011E, 'shw': 0x0121, 'hx_tick': 0x0124, 'hz_src': 0x0127}
+      'mhc_wrap': 0x011E, 'shw': 0x0121, 'hx_tick': 0x0124, 'hz_src': 0x0127,
+      'bh_wrap': 0x012A, 'ds_wrap': 0x012D, 'sfx_slow': 0x0130}
 
 
 # ---------------------------------------------------------------- assembly
@@ -301,6 +302,9 @@ def apply_patches(banks, lock):
         poke(banks, a, new[a])
     # boot stub: DI; 28MHz; MMU0/1 = stage 1 overlay; frame vars; JP entry_128k
     b = bytearray((0xF3, 0x01, 0x3B, 0x24))                   # DI; LD BC,$243B
+    # drive_sfx effect dispatch -> sfx_slow (only beeper effects at 3.5MHz)
+    assert peek(banks, 0x8937, 5) == bytes((0x7E, 0x23, 0x66, 0x6F, 0xE9)), 'unexpected code at $8937'
+    poke(banks, 0x8937, bytes((0xC3, JT['sfx_slow'] & 0xFF, JT['sfx_slow'] >> 8, 0, 0)))
     for reg, val in ((0x07, 3), (0x50, OVL_PAGE_BASE), (0x51, OVL_PAGE_BASE + 1)):
         b += bytes((0x3E, reg, 0xED, 0x79, 0x04,               # LD A,reg; OUT (C),A; INC B
                     0x3E, val, 0xED, 0x79, 0x05))              # LD A,val; OUT (C),A; DEC B
@@ -311,7 +315,7 @@ def apply_patches(banks, lock):
     poke(banks, BOOT, b)
 
 
-def apply_phase2(banks, calls, syms):
+def apply_phase2(banks, calls, syms, smooth_objects=True):
     assert peek(banks, 0xBE08, 4) == bytes((0xED, 0x5B, 0x4A, 0xA2)), 'unexpected code at $BE08'
     assert peek(banks, 0xADBE, 3) == bytes((0xDD, 0x4E, 0x0E)), 'unexpected code at $ADBE'
     assert peek(banks, 0xAEC8, 3) == bytes((0xDD, 0x6E, 0x0B)), 'unexpected code at $AEC8'
@@ -332,6 +336,12 @@ def apply_phase2(banks, calls, syms):
             poke(banks, site, call(syms[f'gs_{target:04x}']))
         elif name == 'animate_hero_car':
             poke(banks, site, call(JT['ahc_wrap']))
+        elif name == 'build_height_table' and smooth_objects:
+            assert target == 0xCD3A
+            poke(banks, site, call(JT['bh_wrap']))
+        elif name == 'draw_scene_objects' and smooth_objects:
+            assert target == 0x8F5F
+            poke(banks, site, call(JT['ds_wrap']))
         elif name == 'scroll_horizon':
             assert target == 0xB848
             poke(banks, site, call(JT['shw']))
@@ -382,6 +392,8 @@ def main():
     ap.add_argument('--z80', default=os.path.join(root, 'work/ChaseHQ/Speccy/build/ChaseHQ-128K.z80'))
     ap.add_argument('--out', default=os.path.join(root, 'work/next'))
     ap.add_argument('--lock', type=int, default=None, help='frames per step (default 5/K)')
+    ap.add_argument('--no-smooth-objects', action='store_true',
+                    help='phase 2 without the phase-0 interpolation of roadside objects')
     ap.add_argument('--persp-fix', default=None,
                     help='tuned perspective tables from fix_perspective.py (352 bytes)')
     ap.add_argument('--k', type=int, default=1,
@@ -399,7 +411,7 @@ def main():
         assert syms.get(name) is not None
     apply_patches(banks, args.lock)
     if args.k > 1:
-        apply_phase2(banks, calls, syms)
+        apply_phase2(banks, calls, syms, not args.no_smooth_objects)
     if args.persp_fix:
         fix = open(args.persp_fix, 'rb').read()
         assert len(fix) == 352

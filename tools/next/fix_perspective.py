@@ -26,16 +26,18 @@ import validate as VA
 
 SCALE_R, DELTA_L, N = 0xE6B0, 0xE760, 22
 FAST_COUNTER, ROAD_POS, ROADBUF = 0xA23F, 0xA26C, 0xEE00
-BUILD_HEIGHT, LAYOUT_ROAD = 0xCD3A, 0xB9F4
+BUILD_HEIGHT, LAYOUT_ROAD, LAYOUT_OBJECTS = 0xCD3A, 0xB9F4, 0xA579
+PAIRS_TOP, N_SLOTS = 0xEB00, 20   # layout_objects pushes (x, x) pairs down from $EB00
 LEFT, RIGHT = 0xE800, 0xEC00
 ROWS = range(0x30, 0x100, 2)
 ROAD_POSITIONS = (190, 234, 280)
 STOP = 0x7636   # never executed during play; fake return address
-LAMBDA = 0.002  # penalty per unit^2 of change from the original byte
+LAMBDA = 0.02   # penalty per unit^2 of change from the original byte
 
 
 class Evaluator:
-    def __init__(self, nex, frame=1530):
+    def __init__(self, nex, frame=1530, mode='edges'):
+        self.mode = mode
         for spec in V.DEFAULT_KEYS.split(','):
             st, n, k = spec.split(':')
             H.SCRIPT.append((int(st), int(n), k))
@@ -71,8 +73,10 @@ class Evaluator:
                 m[ROAD_POS], m[ROAD_POS + 1] = rp & 0xFF, rp >> 8
                 self.call(BUILD_HEIGHT)
                 self.call(LAYOUT_ROAD)
+                self.call(LAYOUT_OBJECTS)
                 s16 = lambda a: (m[a] | m[a + 1] << 8) - (0x10000 if m[a + 1] & 0x80 else 0)
-                out[rp, p] = ([s16(LEFT + rw) for rw in ROWS], [s16(RIGHT + rw) for rw in ROWS])
+                pairs = [(s16(PAIRS_TOP - 4 * (k + 1)), s16(PAIRS_TOP - 4 * (k + 1) + 2)) for k in range(N_SLOTS)]
+                out[rp, p] = ([s16(LEFT + rw) for rw in ROWS], [s16(RIGHT + rw) for rw in ROWS], pairs)
         return out
 
     def jitter(self, tables):
@@ -86,7 +90,28 @@ class Evaluator:
                     tot += sum((x - mu) ** 2 for x in xs) / 8
         return tot / (len(ROAD_POSITIONS) * 2 * len(ROWS))
 
+    def trajectory(self, tables):
+        """Mean squared second difference of each slot's object x over its
+        8 phases plus the first phase of the next slot (where it becomes the
+        slot one nearer), on a straight level road."""
+        e = self.edges(tables)
+        tot, n = 0.0, 0
+        for rp in ROAD_POSITIONS:
+            for k in range(1, N_SLOTS):
+                for side in (0, 1):
+                    seq = [e[rp, p][2][k][side] for p in range(8)] + [e[rp, 0][2][k - 1][side]]
+                    if any(abs(x) > 400 for x in seq):
+                        continue
+                    for i in range(1, len(seq) - 1):
+                        d2 = seq[i - 1] - 2 * seq[i] + seq[i + 1]
+                        tot += d2 * d2
+                        n += 1
+        return tot / max(n, 1)
+
     def cost(self, tables):
+        if self.mode == 'trajectory':
+            pen = sum((a - b) ** 2 for a, b in zip(tables, self.orig)) * LAMBDA / len(tables)
+            return self.trajectory(tables) + pen
         pen = sum((a - b) ** 2 for a, b in zip(tables, self.orig)) * LAMBDA / len(tables)
         return self.jitter(tables) + pen
 
@@ -94,12 +119,12 @@ class Evaluator:
 def optimise(ev, passes):
     t = list(ev.orig)
     best = ev.cost(t)
-    print(f'start: jitter {ev.jitter(t):.3f} px^2')
+    print(f'start: jitter {ev.jitter(t):.3f} px^2, trajectory {ev.trajectory(t):.3f}')
     for ps in range(passes):
         improved = 0
         t0 = time.time()
         for i in range(len(t)):
-            for step in (1, -1, 2, -2, 3, -3, 6, -6):
+            for step in (1, -1, 3, -3):
                 v = t[i] + step
                 if not 0 <= v <= 255:
                     continue
@@ -111,7 +136,7 @@ def optimise(ev, passes):
                     improved += 1
                     break
                 t[i] = old
-        print(f'pass {ps + 1}: cost {best:.3f}, jitter {ev.jitter(t):.3f} px^2, {improved} changes, {time.time() - t0:.0f}s')
+        print(f'pass {ps + 1}: cost {best:.3f}, jitter {ev.jitter(t):.3f} px^2, trajectory {ev.trajectory(t):.3f}, {improved} changes, {time.time() - t0:.0f}s')
         if not improved:
             break
     return t
@@ -122,12 +147,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--nex', default=os.path.join(root, 'work/next50s/ChaseHQ-Next.nex'))
     ap.add_argument('--out', default=os.path.join(root, 'work/next/persp_fix.bin'))
-    ap.add_argument('--passes', type=int, default=3)
+    ap.add_argument('--passes', type=int, default=4)
     ap.add_argument('--measure-only', action='store_true')
+    ap.add_argument('--mode', choices=('trajectory', 'edges'), default='edges')
     args = ap.parse_args()
-    ev = Evaluator(args.nex)
+    ev = Evaluator(args.nex, mode=args.mode)
     if args.measure_only:
-        print(f'jitter with original tables: {ev.jitter(ev.orig):.3f} px^2')
+        print(f'original tables: jitter {ev.jitter(ev.orig):.3f} px^2, trajectory {ev.trajectory(ev.orig):.3f}')
         return
     t = optimise(ev, args.passes)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)

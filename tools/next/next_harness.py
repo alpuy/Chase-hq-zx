@@ -38,6 +38,8 @@ class NextTracer(H.Tracer):
         self.slow_since = None
         self.slow_t = 0             # T-states executed below 28 MHz
         self.mmu = [0xFF, 0xFF]
+        self.mmu3 = 11              # page in $6000-$7FFF (bank 5 upper half)
+        self.page_store = {}
         self.rom_writes = 0
 
     def write_port(self, registers, port, value, offset=0):
@@ -69,6 +71,15 @@ class NextTracer(H.Tracer):
                 self.slow_t += t - self.slow_since
                 self.slow_since = None
             self.speed = value & 3
+        elif reg == 0x53:
+            # emulate remapping $6000-$7FFF: swap page contents in place
+            bank5 = self.simulator.memory.banks[5]
+            self.page_store[self.mmu3] = bytes(bank5[0x2000:0x4000])
+            new = self.page_store.get(value)
+            if new is None:
+                new = self.pages.get(value, bytes(0x2000))
+            bank5[0x2000:0x4000] = new
+            self.mmu3 = value
         elif reg in (0x50, 0x51):
             slot = reg - 0x50
             self.mmu[slot] = value

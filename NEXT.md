@@ -101,7 +101,7 @@ midiendo con un simulador qué memoria escribe cada una:
 - **`move_hero_car`** se ejecuta una vez por tick, pero su cambio en
   `road_pos` (giro y empuje de las curvas) se reparte en los 5 frames. Al
   llegar el siguiente tick la posición es exactamente la original.
-- Las variables nuevas ocupan $7F8D-$7FD1, dentro de 115 bytes que el
+- Las variables nuevas ocupan $7F8D-$7FDB, dentro de 115 bytes que el
   desensamblado marca como no usados y que el juego no toca en una sesión
   completa registrada.
 
@@ -147,26 +147,44 @@ midiendo con un simulador qué memoria escribe cada una:
 **Temblor lateral de los objetos:**
 - **Causa.** `build_curve_table` usa dos tablas de perspectiva
   (`persp_x_scale_right` $E6B0 y `persp_x_delta_left` $E760, 8 × 22 bytes)
-  con una variante por cada octavo de casilla de carretera, elegida por los
-  3 bits altos de `fast_counter`. Sus redondeos no son coherentes entre
-  variantes: en una recta, el borde de la carretera en una fila fija se mueve
-  ±1-2 px de una variante a otra, y los objetos que se apoyan en él tiemblan.
-  A 10 fps no se notaba; a 50 fps sí.
-- **Corrección.** `tools/next/fix_perspective.py` ejecuta el propio código del
-  juego en el simulador, sobre una recta llana, en las 8 variantes y 3
-  posiciones laterales. Ajusta los bytes de esas tablas (descenso por
-  coordenadas, penalizando alejarse del original) para que los bordes
-  coincidan entre variantes. Resultado: 34 de 352 bytes cambiados, como mucho
-  ±3. La varianza del borde baja de 0,247 a 0,124 px² y los cambios de sentido
-  de la X de los objetos en 600 frames bajan de 188 a 61 (−68 %). Lo que queda
-  es redondeo entero (~0,35 px).
-- La tabla vertical (`persp_y_scale`) ya era monótona y continua entre
-  casillas, así que no se toca.
-- La partida sigue siendo idéntica a la versión de 10 fps hasta el primer
-  choque.
+  con una variante por cada octavo de casilla de carretera, según los 3 bits
+  altos de `fast_counter`. Sus redondeos no encajan entre variantes. En una
+  recta, el borde de la carretera en una fila fija se mueve ±1-2 px, y al
+  cambiar de casilla la X de un objeto salta hacia atrás o hacia delante
+  (diente de sierra). A 10 fps no se notaba; a 50 fps sí.
+- **Corrección principal: interpolar los objetos** (`bh_wrap` y `ds_wrap`).
+  En cada frame se ejecutan `build_height_table`, `layout_road` y
+  `layout_objects` una vez más con `fast_counter` = 0, es decir, la
+  geometría alineada con la casilla, que es coherente consigo misma. Los 80
+  bytes de posiciones se guardan en una página libre de la Next mapeada un
+  momento en $6000-$7FFF (MMU3). Justo antes de `draw_scene_objects`, cada
+  objeto se coloca en `fase0[k] + (fase0[k-1] − fase0[k]) × fast_counter / 256`,
+  deslizándose de forma continua de una casilla a la siguiente.
+  - Esa pasada restaura lo que toca: `fast_counter`, el estado del scroll de
+    color del horizonte ($E34B-$E34D) y los acumuladores de bifurcación
+    ($A16D, $A267). Comparando la memoria con y sin pasada en 300 frames no
+    queda ninguna diferencia.
+  - La detección de choques sigue usando las posiciones originales del juego,
+    porque se interpola después de ella.
+  - Si en ese frame ha sonado un efecto de *beeper* a 3,5 MHz, se salta la
+    pasada para no pasarse de tiempo, y se reutilizan las posiciones del frame
+    anterior, desplazadas si la carretera ha avanzado una o dos casillas.
+- **Sonido.** `drive_sfx` ahora va a 28 MHz y solo sus efectos de *beeper*
+  (derrape, golpes, "bip", el salto de $8937) bajan a 3,5 MHz (`sfx_slow`).
+  El motor y la sirena son del chip AY y no dependen de la CPU.
+- **Además**, `tools/next/fix_perspective.py` reajusta esas tablas
+  ejecutando el código del juego sobre una recta llana en las 8 variantes:
+  34 de 352 bytes, ±3 como mucho. Esto reduce el temblor de los propios
+  bordes de la carretera.
+- **Resultado medido** (600 frames con curvas y giros): los cambios de sentido
+  de la X de los objetos bajan de 188 a 21 (−89 %), y los saltos de 2 px o más
+  de 293 a 122; los que quedan son sobre todo crecimiento real al acercarse y
+  cambios de sprite. Lo que queda ocurre girando, en frames en los que sonó un
+  efecto de *beeper*. Todos los pasos duran 1 frame. La partida sigue siendo
+  idéntica a la versión de 10 fps hasta el primer choque.
 
 ```bash
-python3 tools/next/fix_perspective.py                # -> work/next/persp_fix.bin
+python3 tools/next/fix_perspective.py                # -> work/next/persp_fix.bin (opcional)
 python3 tools/next/build_next.py --k 5 --persp-fix work/next/persp_fix.bin --out work/next50
 python3 tools/video.py work/A.nex work/B.nex cmp.mp4 --zoom   # área de juego ×3
 ```
