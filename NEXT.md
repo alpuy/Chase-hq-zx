@@ -285,14 +285,45 @@ la pila se sustituye por una sola pieza de alto fijo. Los bitmaps se guardan
 con la fila de abajo primero, como los del juego. El dibujado de objetos baja
 del 22,5 % al 17,5 % del frame, porque es un sprite en vez de varios.
 
+Más cerca que la distancia de composición, el objeto sigue creciendo con la
+perspectiva, como hacía el original al estirarse. El límite es el plotter con
+máscara, de 64 px de ancho como máximo. Un objeto más ancho, como el de 72 px
+de las fases 2 y 5, se dibuja un poco más pequeño solo en los niveles más
+cercanos. Así todos los objetos estirables del juego quedan compuestos.
+
+**Señales y otros objetos simples** (rutinas $9278/$92E1): antes no se
+ampliaban, porque sus pares apuntan al byte de ancho de la entrada y no al de
+alto. Ahora pasan por el mismo sistema: imagen del dibujo más cercano, 30
+tamaños y cabecera con desplazamiento de entrada 7k. El puntero del objeto
+apunta directamente a la entrada de directorio. `obj_idx` calcula el nivel
+fino y la fracción antes de mapear la página. Un gancho nuevo, `sgn_off`, en
+$928D/$92F6, desliza el desplazamiento horizontal de forma continua igual que
+`part_off`.
+
+**Coches.** Los tamaños de cada vehículo se generan a partir del dibujo más
+cercano, reducido por promedio, hasta la mitad de su altura
+(`CAR_NEAR_MIN`). Por debajo se usan los dibujos lejanos originales del juego:
+a ese tamaño se leen mejor que cualquier reducción. `--no-car-fromnear` vuelve
+al método anterior. Sus bitmaps salen de la página fija y pasan a las páginas
+de escenario. Cada tabla de 11 entradas lleva detrás el número de su página,
+y `lodptr` la mapea en $2000-$3FFF antes de dibujar el coche. Como los coches
+se dibujan dentro de `draw_scene_objects`, `ds_map` restaura la página normal
+al final. Esto libera unos 5 KB por fase en la página fija.
+
+**Rendimiento medido** (simulador, recorriendo las 5 fases): durante la
+carrera, el trabajo máximo por frame es de 0,82 en la fase 1, 0,85 en la 2,
+0,91 en la 3, 0,94 en la 4 y 0,85 en la 5, sin ningún frame pasado. Solo el
+primer frame tras cargar cada fase llega a 1,00-1,02, por el efecto de
+transición de entrada. El bloqueo de frames lo absorbe en el siguiente.
+
 **Memoria.** Las páginas de escenario de 8 KB son un fondo común a todas las
 fases: páginas 29-95, es decir, bancos 14-47, con lo que el NEX sigue en modo
 768 KB. Las imágenes idénticas comparten bitmaps entre el lado izquierdo y el
 derecho y entre fases. Un objeto que no cabe en una página se reparte por
 tramos de niveles consecutivos. Su entrada de directorio lleva la página 0 y
 apunta a una lista (último nivel, página, dirección), y `dir_map` elige el
-tramo con el nivel fino (`FINEQ`) ya calculado. En total ocupan 234 KB en 33
-páginas. La página auxiliar de `SCRATCH_PG` pasa de la 40 a la 28, reservada:
+tramo con el nivel fino (`FINEQ`) ya calculado. Con objetos, señales y
+coches, el total es de 335 KB en 44 de las 67 páginas disponibles. La página auxiliar de `SCRATCH_PG` pasa de la 40 a la 28, reservada:
 antes caía dentro de las páginas de escenario de la fase 3 y podía pisarlas.
 
 Los punteros de pieza del juego apuntan a un directorio en la página fija de

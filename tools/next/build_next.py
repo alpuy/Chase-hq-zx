@@ -33,6 +33,8 @@ SCN_PAGE_BASE = SCRATCH_PAGE + 1
 SCN_PAGE_LAST = 95                # bank 47: the NEX stays in 768K mode
 SCN_COMPOSE = True     # stretchy objects drawn as one uniformly scaled sprite
 COMPS, COMP_PLACE = {}, {}
+CAR_FROMNEAR = True   # vehicle sizes scaled from the nearest drawing...
+CAR_NEAR_MIN = 0.5    # ...down to this fraction of its height
 CODE_LEN = 0
 SCN_ORG = 0x2000                  # mapped at $2000-$3FFF while roadside objects are drawn
 DATA = 0x0A00
@@ -46,7 +48,7 @@ JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
       'mhc_wrap': 0x011E, 'shw': 0x0121, 'hx_tick': 0x0124, 'hz_src': 0x0127,
       'bh_wrap': 0x012A, 'ds_wrap': 0x012D, 'sfx_ay': 0x0130,
       'str_q': 0x0133, 'part_off': 0x0136, 'obj_idx': 0x0139,
-      'ds_map': 0x013C, 'part_sel': 0x013F}
+      'ds_map': 0x013C, 'part_sel': 0x013F, 'sgn_off': 0x0142}
 
 
 # ---------------------------------------------------------------- assembly
@@ -209,18 +211,24 @@ def expand_table(mem, table_addr, base_addr, blob):
     plan, anchors = target_heights(entries)
     table = bytearray()
     sizes = []
+    h0 = anchors[0][1]['h']
     for d, h, orig in plan:
-        if orig is not None:
+        # from the nearest drawing down to half its height; smaller than that
+        # the game's own hand-drawn far sprites read better than any scaling
+        near = CAR_FROMNEAR and h >= h0 * CAR_NEAR_MIN
+        if orig is not None and (not near or d == 0):
             table += orig['raw']
             sizes.append((orig['w'] * 8, orig['h'], 'orig'))
             continue
         # reuse an anchor of the same height if rounding landed on one
-        same = [e for ad, e in anchors if e['h'] == h]
+        same = [e for ad, e in anchors if e['h'] == h and (not near or ad == 0)]
         if same:
             table += same[0]['raw']
             sizes.append((same[0]['w'] * 8, h, 'orig'))
             continue
-        src = [e for ad, e in anchors if ad < d][-1]
+        # every size from the nearest original drawing (as the scenery), or
+        # from the next bigger original
+        src = anchors[0][1] if near else [e for ad, e in anchors if ad < d][-1]
         s = h / src['h']
         rows = sd.decode(mem, src)
         # crop to the columns that actually hold the car (ink, or opaque if masked)
@@ -462,7 +470,7 @@ def expand_part(mem, part, alloc, shared=None, generate=True):
     out = bytearray()
     out += bytes((tab_at & 0xFF, tab_at >> 8))
     for boff, idx, _ in levels:
-        out += bytes((boff & 0xFF, 7 * idx + 2))
+        out += bytes((boff & 0xFF, 7 * idx + eoff))
     for _, _, c in levels:
         out += bytes((max(-128, min(127, round(c))) & 0xFF,))
     out += bytes((1 if 'R' in sides else 0xFF, bmin & 0xFF, bmax & 0xFF))
@@ -524,7 +532,10 @@ def comp_sizes(comp):
     sizes, lv, seen = [], [], {}
     for q in range(1, SCN_LEVELS + 1):
         dc = level_depth(q)
-        sc = 1.0 if dc <= d0 else yscale(None, dc) / yscale(None, d0)
+        # nearer than the composed depth the object keeps growing, as far as
+        # the masked plotter's 64 px allow (wider objects are drawn a bit
+        # smaller throughout their nearest levels)
+        sc = min(yscale(None, dc) / yscale(None, d0), 64 / W, 200 / Hh)
         h = max(2, round(Hh * sc))
         wq = max(1, round(W * sc))
         if (wq, h) not in seen:
@@ -545,7 +556,7 @@ def comp_sizes(comp):
     return lv, sizes
 
 
-def comp_header(lv, sizes, side, x0, W, tab_at, local):
+def comp_header(lv, sizes, side, x0, W, tab_at, local, eoff=2):
     """The part header: LOD table, 30 (offset, entry) pairs, 30 centres,
     sign, offset min/max. local: size index -> entry in this chunk's table
     (levels drawn from another chunk get a dummy entry)."""
@@ -562,7 +573,7 @@ def comp_header(lv, sizes, side, x0, W, tab_at, local):
         levels.append((boff, local.get(si, 0), centre))
     out = bytearray((tab_at & 0xFF, tab_at >> 8))
     for boff, idx, _ in levels:
-        out += bytes((boff & 0xFF, 7 * idx + 2))
+        out += bytes((boff & 0xFF, 7 * idx + eoff))
     for _, _, c in levels:
         out += bytes((max(-128, min(127, round(c))) & 0xFF,))
     out += bytes((1 if side == 'R' else 0xFF, min(b for b, _, _ in levels) & 0xFF,
@@ -582,7 +593,7 @@ def place_composites(allcomps):
         for key, (c, _) in comps.items():
             sig = (c['w'], c['h'], tuple((tuple(p), tuple(o)) for p, o in c['rows']))
             g = groups.setdefault(sig, {'comp': c, 'vars': {}})
-            g['vars'].setdefault((key[1], c['x0']), []).append((stage, key))
+            g['vars'].setdefault((key[1], c['x0'], key[2]), []).append((stage, key))
     result = {}
     for g in sorted(groups.values(), key=lambda g: -g['comp']['w'] * g['comp']['h']):
         c = g['comp']
@@ -620,9 +631,11 @@ def place_composites(allcomps):
                 tab += bytes((box, 1, h, a_bmp & 0xFF, a_bmp >> 8, a_pre & 0xFF, a_pre >> 8))
             blob = bytearray()
             qmax = max(q + 1 for q in range(SCN_LEVELS) if lv[q] in local)
-            for i, (side, x0) in enumerate(g['vars']):
-                blob += comp_header(lv, sizes, side, x0, c['w'], tab_at, local)
-                placed[(side, x0)].append((qmax, pg[0], base + COMP_HDR * i))
+            for i, v in enumerate(g['vars']):
+                side, x0, kind = v
+                blob += comp_header(lv, sizes, side, x0, c['w'], tab_at, local,
+                                    2 if kind == 'T' else 0)
+                placed[v].append((qmax, pg[0], base + COMP_HDR * i))
             blob += tab + bits
             assert len(blob) == n
             pg[1][base - SCN_ORG:base - SCN_ORG + n] = blob
@@ -634,7 +647,7 @@ def place_composites(allcomps):
 
 def composites(mem):
     """{(stream, side): (composed image, [defs arg sites])} for stretchy
-    objects that can be drawn as one sprite (<= 64 px wide)."""
+    objects that can be drawn as one sprite (scaled to <= 64 px wide)."""
     w = lambda a: mem[a] | mem[a + 1] << 8
     scale = yscale(None, 1.5)
     out = {}
@@ -643,16 +656,20 @@ def composites(mem):
         for i in range(1, 31):
             e = base + 7 * i
             rt, arg = w(e + 5), w(e + 3)
-            if rt not in STRETCHY:
+            if rt in STRETCHY:
+                side, kind = ('R' if rt == 0x9171 else 'L'), 'T'
+            elif rt in SIMPLE:
+                side, kind = ('R' if rt == 0x92E1 else 'L'), 'S'
+            else:
                 continue
-            side = 'R' if rt == 0x9171 else 'L'
-            key = (arg, side)
+            key = (arg, side, kind)
             if key not in out:
                 try:
-                    c = compose.compose(mem, arg, side, scale)
+                    c = (compose.compose(mem, arg, side, scale) if kind == 'T'
+                         else compose.compose_simple(mem, arg, side))
                 except Exception:
                     c = None
-                if not c or c['w'] > 64 or c['h'] > 200:
+                if not c or c['w'] > 96 or c['h'] > 200:
                     continue
                 out[key] = (c, [])
             out[key][1].append(e + 3)
@@ -669,23 +686,27 @@ def build_overlay(code, mem, stage):
         return ovl, stats
     ptrs = [mem[sd.LOD_PTRS + 2 * i] | mem[sd.LOD_PTRS + 2 * i + 1] << 8 for i in range(sd.N_LOD_PTRS)]
     uniq = sorted(set(ptrs))
+    # vehicle tables (11 entries + the page of their new bitmaps) stay here;
+    # the bitmaps go to a scenery page, mapped by lodptr while a car is drawn
     tables_at = DATA + 16
-    blob_at = tables_at + 77 * len(uniq)
+    blob_at = tables_at + 78 * len(uniq)
     blob = bytearray()
     newaddr = {}
     for i, p in enumerate(uniq):
-        t, sizes = expand_table(mem, p, blob_at, blob)
-        a = tables_at + 77 * i
+        dry = bytearray()
+        expand_table(mem, p, SCN_ORG, dry)
+        pg = POOL.fit(len(dry))
+        base = Pool.take(pg, len(dry))
+        bits = bytearray()
+        t, sizes = expand_table(mem, p, base, bits)
+        pg[1][base - SCN_ORG:base - SCN_ORG + len(bits)] = bits
+        a = tables_at + 78 * i
         ovl[a:a + 77] = t
+        ovl[a + 77] = pg[0]
         newaddr[p] = a
         stats[f'${p:04X}'] = sizes
-    if blob_at + len(blob) > 0x4000:
-        raise SystemExit(f'stage {stage}: overlay data too big')
-    ovl[blob_at:blob_at + len(blob)] = blob
-    if blob_at + len(blob) > BACKDROPS:
-        raise SystemExit(f'stage {stage}: LOD data overlaps the backdrop copies')
-    if blob_at + len(blob) > SCN_ORG:
-        raise SystemExit(f'stage {stage}: car LOD data must end below ${SCN_ORG:04X}')
+        stats.setdefault('car_bytes', 0)
+        stats['car_bytes'] += len(bits)
     # Scenery parts live in as many 8K scenery pages as needed, each mapped at
     # SCN_ORG while its part is drawn. The game's part pointers are redirected
     # to a directory here in the normal overlay: (page, real address) per part.
@@ -721,14 +742,16 @@ def build_overlay(code, mem, stage):
     # ('fixed height' part, terminator), also in the always-mapped page. An
     # object cut into level ranges has page 0 and a list of
     # (last level, page, header address) instead.
-    # records go after the directory, or in the gap between the code and DATA
-    regions = [[dir_at + 3 * len(parts), SCN_ORG], [0x0100 + CODE_LEN, DATA]]
+    # records go after the directory, or in the gaps around the code
+    regions = [[dir_at + 3 * len(parts), SCN_ORG], [0x0100 + CODE_LEN, DATA],
+               [0x0070, 0x0100]]   # unused below the code (past the NMI vector)
     if regions[0][0] > SCN_ORG:
         raise SystemExit(f'stage {stage}: no room for the scenery directory below ${SCN_ORG:04X}')
     comp_patches = []
     for key, (c, sites) in comps.items():
         chunks = COMP_PLACE[(stage, key)]
-        n = 3 + (4 * len(chunks) if len(chunks) > 1 else 0) + 4
+        stream = key[2] == 'T'      # signs point straight at the directory entry
+        n = 3 + (4 * len(chunks) if len(chunks) > 1 else 0) + (4 if stream else 0)
         for r in regions:
             if r[1] - r[0] >= n:
                 break
@@ -745,9 +768,12 @@ def build_overlay(code, mem, stage):
             for i, (qmax, page, a) in enumerate(chunks):
                 q = SCN_LEVELS if i == len(chunks) - 1 else qmax
                 ovl[lst + 4 * i:lst + 4 * i + 4] = bytes((q, page, a & 0xFF, a >> 8))
-        st = d + n - 4
-        ovl[st:st + 4] = bytes((0x02, d & 0xFF, d >> 8, 0x01))
-        comp_patches += [(site, st) for site in sites]
+        if stream:
+            st = d + n - 4
+            ovl[st:st + 4] = bytes((0x02, d & 0xFF, d >> 8, 0x01))
+            comp_patches += [(site, st) for site in sites]
+        else:
+            comp_patches += [(site, d) for site in sites]
     nxt = regions[0][0]
     patches = [(site, dir_of[part]) for part, sites in parts for site in sites] + comp_patches
     # the patch list is only read at stage load, with the normal page mapped:
@@ -838,6 +864,9 @@ def apply_patches(banks, lock):
     poke(banks, 0x91BA, call(JT['part_off']) + bytes(1))
     assert peek(banks, 0x91B6, 4) == bytes((0xEB, 0x5E, 0x23, 0x56)), 'unexpected code at $91B6'
     poke(banks, 0x91B6, call(JT['part_sel']) + bytes(1))
+    for a in (0x928D, 0x92F6):
+        assert peek(banks, a, 3) == bytes((0x46, 0x23, 0x6E)), f'unexpected code at ${a:04X}'
+        poke(banks, a, call(JT['sgn_off']))
     # speech at 28MHz: the per-sample DJNZ delay in play_speech_128k (source
     # $F38E, relocated to $8182 at start-up) goes from 19 to 256 iterations,
     # so the sample rate stays within ~1% of the original
@@ -937,6 +966,8 @@ def main():
                          "derives every smaller size from it by perspective; 'original' uses only "
                          "the game's own sprites; 'nearest'/'box' add in-between sizes from the "
                          "nearest bigger original")
+    ap.add_argument('--no-car-fromnear', action='store_true',
+                    help='generate each vehicle size from the next bigger original drawing')
     ap.add_argument('--no-compose', action='store_true',
                     help='keep stretchy roadside objects as stacks of parts')
     ap.add_argument('--no-smooth-objects', action='store_true',
@@ -949,6 +980,8 @@ def main():
     global SCN_SPRITES, SCN_COMPOSE
     SCN_SPRITES = args.scenery_sprites
     SCN_COMPOSE = not args.no_compose
+    global CAR_FROMNEAR
+    CAR_FROMNEAR = not args.no_car_fromnear
     if args.lock is None:
         args.lock = max(1, 5 // args.k)
     os.makedirs(args.out, exist_ok=True)

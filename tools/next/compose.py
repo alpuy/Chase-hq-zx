@@ -87,3 +87,25 @@ def compose(mem, stream, side, scale):
     # keep the base row (bottom) where it was: only crop the top
     rows = [(px[y][ca:cb], op[y][ca:cb]) for y in range(ra, Hh)]
     return {'rows': rows, 'w': cb - ca, 'h': Hh - ra, 'x0': x0 + ca, 'parts': len(parts)}
+
+
+def compose_simple(mem, part, side):
+    """The same for a simple object (a sign): one LOD entry, whose pairs
+    point at the entry's width byte instead of its height."""
+    lod = w16(mem, part)
+    b, off = mem[part + 2], mem[part + 3]
+    b = b - 256 if b > 127 else b
+    e = {'w': mem[lod + off], 'flags': mem[lod + off + 1], 'h': mem[lod + off + 2],
+         'bmp': w16(mem, lod + off + 3), 'pre': w16(mem, lod + off + 5)}
+    if not (1 <= e['w'] <= 8 and 1 <= e['h'] <= 200):
+        return None
+    bm = sd.decode(mem, e)[::-1]                  # stored bottom row first
+    w = e['w'] * 8
+    x = b if side == 'R' else 16 - b - w
+    cols = [k for k in range(w) if any(op[k] for _, op in bm)]
+    rws = [y for y in range(len(bm)) if any(bm[y][1])]
+    if not cols or not rws:
+        return None
+    ca, cb = cols[0], cols[-1] + 1
+    rows = [(px[ca:cb], op[ca:cb]) for px, op in bm[rws[0]:]]
+    return {'rows': rows, 'w': cb - ca, 'h': len(rows), 'x0': x + ca, 'parts': 1}

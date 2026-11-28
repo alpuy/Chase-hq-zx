@@ -121,6 +121,7 @@ DATA        EQU $0A00           ; remap table (10 bytes) then expanded LOD table
             JP obj_idx          ; $0139
             JP ds_map           ; $013C
             JP part_sel         ; $013F
+            JP sgn_off          ; $0142
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -248,7 +249,7 @@ ls_ok:      LD (DFULL),A
             RET
 
 ; Replaces $AEF6-$AEFC: HL = hazard's LOD table + offset. Tables below $4000
-; are our 11-entry ones and use the full depth; anything else (tumbleweeds,
+; are our 11-entry ones (plus their bitmaps' page) and use the full depth; anything else (tumbleweeds,
 ; barriers, the attract demo's stage) keeps the original halved index.
 lodptr:     LD H,(IX+$0A)
             LD L,(IX+$09)
@@ -256,6 +257,12 @@ lodptr:     LD H,(IX+$0A)
             CP $40
             JR NC,lp_orig
             PUSH DE
+            LD DE,77            ; the table's bitmaps live in the scenery page
+            ADD HL,DE           ; named after its 11 entries: map it at
+            LD A,(HL)           ; $2000-$3FFF (ds_map restores the normal one)
+            CALL set_mmu1
+            OR A
+            SBC HL,DE
             LD A,(DFULL)
             LD E,A
             ADD A,A
@@ -654,8 +661,13 @@ po_orig:    LD BC,(ORIGOFF)
 obj_idx:    LD A,D
             CP $40
             JR NC,oi_orig
+            CALL calc_q         ; fine level and fraction first: dir_map
+            LD (FINEQ),A        ; picks the level range's page with it
+            CALL calc_frac
+            LD (FFRAC),A
             CALL dir_map        ; DE = real part address, its page mapped
-            JP calc_q
+            LD A,(FINEQ)
+            RET
 oi_orig:    LD A,B
             CP 10
             RET C
@@ -707,6 +719,26 @@ part_sel:   LD A,D
             LD E,(HL)
             INC HL
             LD D,(HL)
+            RET
+
+; Replaces 'LD B,(HL) / INC HL / LD L,(HL)' at $928D and $92F6 (signs and
+; other simple objects): HL = part + 2q, this level's (offset, entry) pair.
+; Expanded parts get the offset slid towards the next level's, as part_off
+; does for the stretchy ones. Out: B = offset, L = entry. Preserves DE.
+sgn_off:    LD A,H
+            CP $40
+            JR NC,so_orig
+            LD A,(FINEQ)
+            ADD A,A
+            DEC A
+            LD C,A
+            LD B,0
+            OR A
+            SBC HL,BC           ; part + 1
+            CALL part_off       ; HL = SCR_PAIR
+so_orig:    LD B,(HL)
+            INC HL
+            LD L,(HL)
             RET
 
 ; ---------------------------------------------------------------- objects
