@@ -258,7 +258,20 @@ partidas divergen tras un choque.
    derecho) que dibuja cada pieza. Las señales (rutinas simples) usan los
    niveles, pero todavía sin este deslizamiento.
 
-**Medido** (1000 frames, fase 1):
+**Modo por defecto: `--scenery-sprites fromnear`.** Tras ver los resultados,
+los sprites intermedios ya no mezclan los dibujos del juego: el dibujo
+original más grande se usa tal cual para la distancia más cercana y todos los
+demás tamaños se generan directamente a partir de él. Se reducen con la escala
+de perspectiva del propio juego (`persp_y_scale` $E600, la misma con la que se
+estiran troncos y postes) por vecino más próximo, que conserva el punteado y
+los bordes. La separación respecto al borde de la carretera sigue esa misma
+escala, así que el objeto mantiene su forma y proporción en todos los tamaños.
+Otros modos: `original` (solo los dibujos del juego, con profundidad continua
+y anclado), `nearest` y `box` (intermedios desde el dibujo inmediatamente
+mayor). Las piezas que no caben en la página de escenario usan sus dibujos
+originales: 1 en la fase 1, 10 en la 2, 8 en la 3, 0 en la 4 y 9 en la 5.
+
+**Medido con la primera versión (`box`)** (1000 frames, fase 1):
 - cambios de tamaño cada 8,5 frames de mediana frente a 24, siempre de 1 px
   de altura (antes hasta 2);
 - quiebros grandes del centro (segunda diferencia ≥ 5 px): de 149 a 36;

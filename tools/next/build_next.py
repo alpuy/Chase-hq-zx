@@ -126,6 +126,22 @@ def scale(rows, src_w, src_h, dst_w, dst_h):
     return out
 
 
+def scale_nearest(rows, src_w, src_h, dst_w, dst_h):
+    """Point-sample 1-bit (pixel, opaque) rows: keeps dither patterns and hard
+    edges instead of averaging them into blobs."""
+    out = []
+    for ty in range(dst_h):
+        sy = min(src_h - 1, int((ty + 0.5) * src_h / dst_h))
+        px, op = rows[sy]
+        prow, orow = [], []
+        for tx in range(dst_w):
+            sx = min(src_w - 1, int((tx + 0.5) * src_w / dst_w))
+            prow.append(px[sx])
+            orow.append(op[sx])
+        out.append((prow, orow))
+    return out
+
+
 def encode_masked(rows, content_w, box_bytes, xoff):
     data = bytearray()
     for px, op in rows:
@@ -233,6 +249,7 @@ def expand_table(mem, table_addr, base_addr, blob):
 # continuously (the same offset serves both sides: centre_left + centre_right
 # = 16 for any offset).
 SCN_LEVELS = 30
+SCN_SPRITES = 'fromnear'   # 'fromnear' (all sizes from the nearest original), 'original', 'nearest', 'box'
 STRETCHY = (0x9171, 0x916C)
 SIDES = {}            # part -> {'L', 'R'}: which side(s) draw it
 CCS = {}              # generated sprite key -> content centre x in its box
@@ -272,6 +289,19 @@ def scenery_parts(mem):
             continue
         good[p] = sorted(sites)
     return good
+
+
+YTAB = None      # persp_y_scale row 0, read from bank 0 in main()
+
+
+def yscale(mem, depth):
+    """The game's perspective scale at a (fractional) depth slot: row 0 of
+    persp_y_scale ($E600, 22 columns), interpolated between columns."""
+    col = max(0.0, min(21.0, depth))
+    i = int(col)
+    a = YTAB[i]
+    b = YTAB[min(21, i + 1)]
+    return a + (b - a) * (col - i)
 
 
 def content_centre(mem, e):
@@ -328,6 +358,8 @@ def expand_part(mem, part, alloc, shared=None, generate=True):
     for q in range(1, SCN_LEVELS + 1):
         dc = level_depth(q)
         exact = [a for a in anchors if abs(a[0] - dc) < 1e-6]
+        if SCN_SPRITES == 'fromnear' and generate:
+            exact = []          # only the nearest original is used as drawn
         if exact or dc <= anchors[0][0]:
             a = exact[0] if exact else anchors[0]
             key = ('orig', a[2]['raw'])
@@ -342,6 +374,14 @@ def expand_part(mem, part, alloc, shared=None, generate=True):
         # source: nearest anchor that is at least as big
         src = [a for a in anchors if a[2]['h'] >= h]
         src = min(src, key=lambda a: a[2]['h']) if src else anchors[0]
+        if SCN_SPRITES == 'fromnear' and generate:
+            # every other size comes straight from the nearest original, scaled
+            # by the game's own vertical perspective (persp_y_scale, the same
+            # scale the stretched trunks and poles use), not by the game's
+            # in-between drawings
+            d0, e0 = anchors[0][0], anchors[0][2]
+            h = max(2, round(e0['h'] * yscale(mem, dc) / yscale(mem, d0)))
+            src = anchors[0]
         if not generate:
             # no room for new sprites: the original size nearest to the target
             src = min(anchors, key=lambda a: abs(a[2]['h'] - h))
@@ -368,7 +408,8 @@ def expand_part(mem, part, alloc, shared=None, generate=True):
                 # keep the content's position in its box: scale about the box
                 sw = x1 - x0
                 dw = max(2, round(sw * h / e['h']))
-                new = scale([(px[x0:x1], op[x0:x1]) for px, op in rows], sw, e['h'], dw, h)
+                scaler = scale_nearest if SCN_SPRITES in ('nearest', 'fromnear') else scale
+                new = scaler([(px[x0:x1], op[x0:x1]) for px, op in rows], sw, e['h'], dw, h)
                 box = (dw + 4 + 7) // 8
                 xoff = (box * 8 - 4 - dw) // 2
                 bmp = encode_masked(new, dw, box, xoff)
@@ -381,11 +422,17 @@ def expand_part(mem, part, alloc, shared=None, generate=True):
             t = table[idx]
             wpx = (t[0] if t is not None else next(b for b in blobs if b[0] == idx)[1]) * 8
             cc = CCS[key]
+        if SCN_SPRITES == 'fromnear' and generate:
+            # centre's distance from the road edge also shrinks with 1/depth
+            k = yscale(mem, dc) / yscale(mem, anchors[0][0])
+            cR, cL = CENTRE_R(anchors[0]) * k, CENTRE_L(anchors[0]) * k
+        else:
+            cR, cL = at(dc, CENTRE_R), at(dc, CENTRE_L)
         offs = []
         if 'R' in sides:
-            offs.append(at(dc, CENTRE_R) - cc)
+            offs.append(cR - cc)
         if 'L' in sides:
-            offs.append(16 - wpx + cc - at(dc, CENTRE_L))
+            offs.append(16 - wpx + cc - cL)
         boff = round(sum(offs) / len(offs))
         boff = max(bmin, min(bmax, boff))
         # design centre for this level, used at run time to slide the offset
@@ -479,7 +526,7 @@ def build_overlay(code, mem, stage):
         room = free[0][1] - free[0][0] - rest
         trial_shared = dict(shared)
         _, data = expand_part(mem, part, dry, trial_shared)
-        if data is not None and len(data) <= room:
+        if SCN_SPRITES != 'original' and data is not None and len(data) <= room:
             a, data = expand_part(mem, part, alloc, shared)
             upgraded += 1
         else:
@@ -671,6 +718,11 @@ def main():
     ap.add_argument('--z80', default=os.path.join(root, 'work/ChaseHQ/Speccy/build/ChaseHQ-128K.z80'))
     ap.add_argument('--out', default=os.path.join(root, 'work/next'))
     ap.add_argument('--lock', type=int, default=None, help='frames per step (default 5/K)')
+    ap.add_argument('--scenery-sprites', choices=('fromnear', 'original', 'nearest', 'box'), default='fromnear',
+                    help="roadside objects: 'fromnear' (default) keeps the nearest original and "
+                         "derives every smaller size from it by perspective; 'original' uses only "
+                         "the game's own sprites; 'nearest'/'box' add in-between sizes from the "
+                         "nearest bigger original")
     ap.add_argument('--no-smooth-objects', action='store_true',
                     help='phase 2 without the phase-0 interpolation of roadside objects')
     ap.add_argument('--persp-fix', default=None,
@@ -678,6 +730,8 @@ def main():
     ap.add_argument('--k', type=int, default=1,
                     help='phase 2: split each original tick into K frames (5 = 50 fps at original speed)')
     args = ap.parse_args()
+    global SCN_SPRITES
+    SCN_SPRITES = args.scenery_sprites
     if args.lock is None:
         args.lock = max(1, 5 // args.k)
     os.makedirs(args.out, exist_ok=True)
@@ -685,6 +739,8 @@ def main():
     ram = Snapshot.get(args.z80).ram(-1)
     banks = [bytearray(ram[i * 0x4000:(i + 1) * 0x4000]) for i in range(8)]
     calls = ml_calls(banks)
+    global YTAB
+    YTAB = list(banks[0][0x2600:0x2616])
     code, syms = assemble_overlay(args.k, calls)
     for name, addr in JT.items():
         assert syms.get(name) is not None
