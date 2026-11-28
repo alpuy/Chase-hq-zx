@@ -26,7 +26,10 @@ from skoolkit.snapshot import Snapshot
 
 OVL_BANK_BASE = 8                 # 16K banks 8..13 = stages 1..6 (pages 16..27)
 OVL_PAGE_BASE = OVL_BANK_BASE * 2
-DATA = 0x0800
+SCN_BANK_BASE = 14                # 16K banks 14..18: scenery page (first 8K) for stages 1..5
+SCN_PAGE_BASE = SCN_BANK_BASE * 2
+SCN_ORG = 0x2000                  # mapped at $2000-$3FFF while roadside objects are drawn
+DATA = 0x0A00
 BACKDROPS = 0x3000
 BOOT = 0x7636                     # dead stage-1 spare space (also used by the Makefile)
 ENTRY_128K = 0xE816
@@ -35,7 +38,9 @@ JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
       'ldtramp': 0x010C, 'speechwrap': 0x010F, 'rm_speed': 0x0112,
       'hz_step': 0x0115, 'hh_gate': 0x0118, 'ahc_wrap': 0x011B,
       'mhc_wrap': 0x011E, 'shw': 0x0121, 'hx_tick': 0x0124, 'hz_src': 0x0127,
-      'bh_wrap': 0x012A, 'ds_wrap': 0x012D, 'sfx_ay': 0x0130}
+      'bh_wrap': 0x012A, 'ds_wrap': 0x012D, 'sfx_ay': 0x0130,
+      'str_q': 0x0133, 'part_off': 0x0136, 'obj_idx': 0x0139,
+      'ds_map': 0x013C}
 
 
 # ---------------------------------------------------------------- assembly
@@ -82,7 +87,7 @@ def assemble_overlay(k, calls):
         a = os.path.join(d, 'o.asm')
         b = os.path.join(d, 'o.bin')
         y = os.path.join(d, 'o.sym')
-        open(a, 'w').write(f'OVL_PAGE_BASE EQU {OVL_PAGE_BASE}\nK EQU {k}\n' + src)
+        open(a, 'w').write(f'OVL_PAGE_BASE EQU {OVL_PAGE_BASE}\nSCN_PAGE_BASE EQU {SCN_PAGE_BASE}\nK EQU {k}\n' + src)
         r = subprocess.run(['pasmo', '--bin', a, b, y], capture_output=True, text=True)
         if r.returncode:
             raise SystemExit('pasmo failed:\n' + r.stdout + r.stderr)
@@ -217,6 +222,214 @@ def expand_table(mem, table_addr, base_addr, blob):
     return table, sizes
 
 
+# ---------------------------------------------------------------- scenery
+# Roadside objects (trees, bushes, poles, lamps, signs) pick their size from a
+# "part": an LOD table address followed by ten (x offset, LOD entry offset)
+# pairs for depth 1..10 (in practice pairs of equal entries, so ~5 sizes, and
+# everything past depth 10 uses the smallest). Expanded parts have SCN_LEVELS
+# levels chosen by continuous depth (slot - fast_counter/256): half steps to
+# depth 10, then one per slot to 20. Intermediate sprites are generated like
+# the cars'; the x offset of each level keeps the object's centre moving
+# continuously (the same offset serves both sides: centre_left + centre_right
+# = 16 for any offset).
+SCN_LEVELS = 30
+STRETCHY = (0x9171, 0x916C)
+SIDES = {}            # part -> {'L', 'R'}: which side(s) draw it
+CCS = {}              # generated sprite key -> content centre x in its box
+SIMPLE = (0x92E1, 0x9278)
+
+
+def level_depth(q):
+    return q / 2 if q <= 20 else 10 + (q - 20)
+
+
+def scenery_parts(mem):
+    """{part: [patch addresses]} for every part used by stretchy/simple objects."""
+    w = lambda a: mem[a] | mem[a + 1] << 8
+    parts = {}
+    for ptr in (0x5CFA, 0x5D00):
+        base = w(ptr)
+        for i in range(1, 31):
+            e = base + 7 * i
+            rt, arg = w(e + 5), w(e + 3)
+            side = 'R' if rt in (0x9171, 0x92E1) else 'L'
+            if rt in STRETCHY:
+                j = arg
+                for _ in range(12):
+                    if mem[j] == 1:
+                        break
+                    parts.setdefault(w(j + 1), set()).add(j + 1)
+                    SIDES.setdefault(w(j + 1), set()).add(side)
+                    j += 3
+            elif rt in SIMPLE:
+                parts.setdefault(arg, set()).add(e + 3)
+                SIDES.setdefault(arg, set()).add(side)
+    good = {}
+    for p, sites in parts.items():
+        lod = w(p)
+        pairs = [(mem[p + 2 + 2 * d], mem[p + 3 + 2 * d]) for d in range(10)]
+        if not (0x4000 <= lod < 0xF000) or any((off - 2) % 7 for _, off in pairs):
+            continue
+        good[p] = sorted(sites)
+    return good
+
+
+def content_centre(mem, e):
+    """x of the middle of what an LOD entry actually draws, from its box's left."""
+    rows = sd.decode(mem, e)
+    cols = [x for x in range(e['w'] * 8)
+            if any(px[x] or (e['flags'] & 1 and op[x]) for px, op in rows)]
+    return (cols[0] + cols[-1] + 1) / 2 if cols else e['w'] * 4
+
+
+def expand_part(mem, part, alloc, shared=None, generate=True):
+    """Build an expanded part; returns its bytes (address assigned by alloc)."""
+    w = lambda a: mem[a] | mem[a + 1] << 8
+    lod = w(part)
+    pairs = [(mem[part + 2 + 2 * d], mem[part + 3 + 2 * d]) for d in range(10)]
+    entry = lambda off: {'w': mem[lod + off - 2], 'flags': mem[lod + off - 1], 'h': mem[lod + off],
+                         'bmp': w(lod + off + 1), 'pre': w(lod + off + 3),
+                         'raw': bytes(mem[lod + off - 2:lod + off + 5])}
+    # anchors: runs of equal pairs -> (mean depth, x offset, entry)
+    anchors = []
+    d = 0
+    while d < 10:
+        e = d
+        while e + 1 < 10 and pairs[e + 1] == pairs[d]:
+            e += 1
+        boff, off = pairs[d]
+        anchors.append(((d + 1 + e + 1) / 2, (boff - 256 if boff > 127 else boff), entry(off)))
+        d = e + 1
+    # sizes along the original anchors can grow or shrink; interpolate in 1/depth
+    def at(dc, key):
+        a = anchors
+        if dc <= a[0][0]:
+            return key(a[0])
+        for (d0, b0, e0), (d1, b1, e1) in zip(a, a[1:]):
+            if dc <= d1:
+                t = (1 / dc - 1 / d0) / (1 / d1 - 1 / d0)
+                return key((d0, b0, e0)) + t * (key((d1, b1, e1)) - key((d0, b0, e0)))
+        d0, b0, e0 = a[-1]
+        return key(a[-1]) * (d0 / dc) if key is HEIGHT else key(a[-1])
+    HEIGHT = lambda a: a[2]['h']
+    for a in anchors:
+        a[2]['cc'] = content_centre(mem, a[2])
+    # where the drawn content's centre sits relative to the road edge:
+    # right side: box left = edge + offset; left side: box right = edge + 16 - offset
+    CENTRE_R = lambda a: a[1] + a[2]['cc']
+    CENTRE_L = lambda a: 16 - a[1] - a[2]['w'] * 8 + a[2]['cc']
+    sides = SIDES.get(part, {'R'})
+    bmin = min(b for _, b, _ in anchors)
+    bmax = max(b for _, b, _ in anchors)
+    table = []          # 7-byte LOD entries for this expanded part
+    blobs = []          # (entry index, bytes) bitmaps to place
+    levels = []
+    cache = {}
+    for q in range(1, SCN_LEVELS + 1):
+        dc = level_depth(q)
+        exact = [a for a in anchors if abs(a[0] - dc) < 1e-6]
+        if exact or dc <= anchors[0][0]:
+            a = exact[0] if exact else anchors[0]
+            key = ('orig', a[2]['raw'])
+            if key not in cache:
+                cache[key] = len(table)
+                table.append(a[2]['raw'])
+            e0 = a[2]
+            levels.append((a[1], cache[key], a[1] + e0['cc'] if 'R' in sides
+                           else 16 - a[1] - e0['w'] * 8 + e0['cc']))
+            continue
+        h = max(2, round(at(dc, HEIGHT)))
+        # source: nearest anchor that is at least as big
+        src = [a for a in anchors if a[2]['h'] >= h]
+        src = min(src, key=lambda a: a[2]['h']) if src else anchors[0]
+        if not generate:
+            # no room for new sprites: the original size nearest to the target
+            src = min(anchors, key=lambda a: abs(a[2]['h'] - h))
+            h = src[2]['h']
+        e = src[2]
+        if h == e['h']:
+            key = ('orig', e['raw'])
+            if key not in cache:
+                cache[key] = len(table)
+                table.append(e['raw'])
+            idx = cache[key]
+            wpx = e['w'] * 8
+            cc = e.get('cc') or content_centre(mem, e)
+        else:
+            key = ('gen', e['raw'], h)
+            if key not in cache and shared is not None and key in shared:
+                cache[key] = len(table)
+                table.append(shared[key])          # 7-byte entry already placed
+            if key not in cache:
+                rows = sd.decode(mem, e)
+                cols = [x for x in range(e['w'] * 8)
+                        if any(px[x] or (e['flags'] & 1 and op[x]) for px, op in rows)]
+                x0, x1 = (cols[0], cols[-1] + 1) if cols else (0, e['w'] * 8)
+                # keep the content's position in its box: scale about the box
+                sw = x1 - x0
+                dw = max(2, round(sw * h / e['h']))
+                new = scale([(px[x0:x1], op[x0:x1]) for px, op in rows], sw, e['h'], dw, h)
+                box = (dw + 4 + 7) // 8
+                xoff = (box * 8 - 4 - dw) // 2
+                bmp = encode_masked(new, dw, box, xoff)
+                pre = encode_masked(new, dw, box, xoff + 4)
+                cache[key] = len(table)
+                table.append(None)
+                blobs.append((cache[key], box, h, bmp, pre))
+                CCS[key] = xoff + dw / 2
+            idx = cache[key]
+            t = table[idx]
+            wpx = (t[0] if t is not None else next(b for b in blobs if b[0] == idx)[1]) * 8
+            cc = CCS[key]
+        offs = []
+        if 'R' in sides:
+            offs.append(at(dc, CENTRE_R) - cc)
+        if 'L' in sides:
+            offs.append(16 - wpx + cc - at(dc, CENTRE_L))
+        boff = round(sum(offs) / len(offs))
+        boff = max(bmin, min(bmax, boff))
+        # design centre for this level, used at run time to slide the offset
+        # continuously towards the neighbouring level's
+        centre = boff + cc if 'R' in sides else 16 - boff - wpx + cc
+        levels.append((boff, idx, centre))
+    if len(table) > 36:
+        raise SystemExit(f'part ${part:04X}: {len(table)} LOD entries (max 36)')
+    # lay out: part header (2 + 2*levels), LOD table (7*n), bitmaps
+    # header: LOD table address, SCN_LEVELS (offset, entry) pairs, SCN_LEVELS
+    # design centres, side sign (+1 right formula, -1 left), offset min, max
+    hdr_len = 2 + 3 * SCN_LEVELS + 3
+    tab_len = 7 * len(table)
+    blob_bytes = sum(len(b[3]) + len(b[4]) for b in blobs)
+    base = alloc(hdr_len + tab_len + blob_bytes)
+    if base is None:
+        return None, None
+    tab_at = base + hdr_len
+    out = bytearray()
+    out += bytes((tab_at & 0xFF, tab_at >> 8))
+    for boff, idx, _ in levels:
+        out += bytes((boff & 0xFF, 7 * idx + 2))
+    for _, _, c in levels:
+        out += bytes((max(-128, min(127, round(c))) & 0xFF,))
+    out += bytes((1 if 'R' in sides else 0xFF, bmin & 0xFF, bmax & 0xFF))
+    tab = bytearray(b''.join(t if t is not None else bytes(7) for t in table))
+    at_b = tab_at + tab_len
+    bits = bytearray()
+    for idx, box, h, bmp, pre in blobs:
+        a_bmp = at_b + len(bits)
+        bits += bmp
+        a_pre = at_b + len(bits)
+        bits += pre
+        ent = bytes((box, 1, h, a_bmp & 0xFF, a_bmp >> 8, a_pre & 0xFF, a_pre >> 8))
+        tab[7 * idx:7 * idx + 7] = ent
+        if shared is not None:
+            for k2, v in cache.items():
+                if v == idx and k2[0] == 'gen':
+                    shared[k2] = ent
+    out += tab + bits
+    sizes = [(t[0] * 8 if t else None, t[2] if t else None) for t in table]
+    return base, bytes(out)
+
+
 def build_overlay(code, mem, stage):
     ovl = bytearray(0x4000)
     ovl[0x0100:0x0100 + len(code)] = code
@@ -240,6 +453,53 @@ def build_overlay(code, mem, stage):
     ovl[blob_at:blob_at + len(blob)] = blob
     if blob_at + len(blob) > BACKDROPS:
         raise SystemExit(f'stage {stage}: LOD data overlaps the backdrop copies')
+    if blob_at + len(blob) > SCN_ORG:
+        raise SystemExit(f'stage {stage}: car LOD data must end below ${SCN_ORG:04X}')
+    # scenery parts go in their own page, mapped at SCN_ORG while drawing
+    scn = bytearray(0x2000)
+    free = [[SCN_ORG, SCN_ORG + 0x2000]]
+    def alloc(n):
+        for r in free:
+            if r[1] - r[0] >= n:
+                a = r[0]
+                r[0] += n
+                return a
+        return None
+    # Every part gets an expanded header (continuous depth, centre anchoring);
+    # as many as fit also get generated in-between sprites. Sizes are measured
+    # with a dry run first so the cheap versions of the rest stay guaranteed.
+    parts = sorted(scenery_parts(mem).items())
+    dry = lambda n: SCN_ORG
+    cheap = {p: len(expand_part(mem, p, dry, None, generate=False)[1]) for p, _ in parts}
+    where = {}
+    shared = {}
+    upgraded = 0
+    for i, (part, sites) in enumerate(parts):
+        rest = sum(cheap[q] for q, _ in parts[i + 1:])
+        room = free[0][1] - free[0][0] - rest
+        trial_shared = dict(shared)
+        _, data = expand_part(mem, part, dry, trial_shared)
+        if data is not None and len(data) <= room:
+            a, data = expand_part(mem, part, alloc, shared)
+            upgraded += 1
+        else:
+            a, data = expand_part(mem, part, alloc, None, generate=False)
+        if a is None:
+            raise SystemExit(f'stage {stage}: no room for scenery part ${part:04X}')
+        scn[a - SCN_ORG:a - SCN_ORG + len(data)] = data
+        where[part] = a
+    patches = [(site, where[part]) for part, sites in parts for site in sites]
+    done, skipped = len(parts), len(parts) - upgraded
+    # the patch list is read at stage load, from the normal overlay
+    plist = blob_at + len(blob)
+    if plist + 4 * len(patches) + 2 > BACKDROPS:
+        raise SystemExit(f'stage {stage}: no room for the scenery patch list')
+    for i, (site, a) in enumerate(patches):
+        ovl[plist + 4 * i:plist + 4 * i + 4] = bytes((site & 0xFF, site >> 8, a & 0xFF, a >> 8))
+    ovl[DATA + 10:DATA + 12] = bytes((plist & 0xFF, plist >> 8))
+    stats['scenery'] = {'parts': done, 'without_new_sprites': skipped, 'patches': len(patches),
+                        'free': sum(r[1] - r[0] for r in free)}
+    stats['_scn'] = scn
     # 8 copies of the backdrop (normal one at $5C00: 24 rows x 10 bytes),
     # rotated left by 0..7 px, each in its own page as draw_road needs
     for k in range(8):
@@ -303,6 +563,20 @@ def apply_patches(banks, lock):
     # drive_sfx effect dispatch -> sfx_ay (beeper effects on the second AY)
     assert peek(banks, 0x8937, 5) == bytes((0x7E, 0x23, 0x66, 0x6F, 0xE9)), 'unexpected code at $8937'
     poke(banks, 0x8937, bytes((0xC3, JT['sfx_ay'] & 0xFF, JT['sfx_ay'] >> 8, 0, 0)))
+    # draw_scene_objects with the scenery page mapped (ml_loop, attract demo,
+    # escape scene); phase 2 replaces the ml_loop one with ds_wrap
+    for a in (0x849B, 0x8586, 0x878D):
+        assert peek(banks, a, 3) == call(0x8F5F), f'unexpected code at ${a:04X}'
+        poke(banks, a, call(JT['ds_map']))
+    # roadside object sizes (see scenery parts in build_overlay)
+    minb = bytes((0x78, 0xFE, 0x0A, 0x38, 0x02, 0x3E, 0x0A))   # LD A,B / CP 10 / JR C,+2 / LD A,10
+    for a, jt in ((0x9193, 'str_q'), (0x927C, 'obj_idx'), (0x92E5, 'obj_idx')):
+        assert peek(banks, a, 7) == minb, f'unexpected code at ${a:04X}'
+        poke(banks, a, call(JT[jt]) + bytes(4))
+    assert peek(banks, 0x91A0, 4) == bytes((0xED, 0x53, 0xBB, 0x91)), 'unexpected code at $91A0'
+    poke(banks, 0x91A2, bytes((0xE6, 0x7F)))                     # LD (ORIGOFF),DE
+    assert peek(banks, 0x91BA, 1) == bytes((0x01,)) and peek(banks, 0x91BD, 1) == bytes((0x09,)), 'unexpected code at $91BA'
+    poke(banks, 0x91BA, call(JT['part_off']) + bytes(1))
     # speech at 28MHz: the per-sample DJNZ delay in play_speech_128k (source
     # $F38E, relocated to $8182 at start-up) goes from 19 to 256 iterations,
     # so the sample rate stays within ~1% of the original
@@ -346,7 +620,6 @@ def apply_phase2(banks, calls, syms, smooth_objects=True):
             assert target == 0xCD3A
             poke(banks, site, call(JT['bh_wrap']))
         elif name == 'draw_scene_objects' and smooth_objects:
-            assert target == 0x8F5F
             poke(banks, site, call(JT['ds_wrap']))
         elif name == 'scroll_horizon':
             assert target == 0xB848
@@ -429,6 +702,9 @@ def main():
         mem = sd.load_stage(args.z80, stage)[0] if stage <= 5 else None
         ovl, stats = build_overlay(code, mem, stage)
         extra[OVL_BANK_BASE + stage - 1] = ovl
+        scn = stats.pop('_scn', None)
+        if scn is not None:
+            extra[SCN_BANK_BASE + stage - 1] = bytes(scn) + bytes(0x2000)
         summary['stages'][stage] = stats
     nex = os.path.join(args.out, 'ChaseHQ-Next.nex')
     write_nex(nex, banks, extra)
@@ -436,7 +712,7 @@ def main():
     print(f'wrote {nex} ({os.path.getsize(nex)} bytes); overlay code {len(code)} bytes')
     for s, st in summary['stages'].items():
         if st:
-            print(f' stage {s}: overlay used {st["bytes_used"]} / 16384 bytes')
+            print(f' stage {s}: overlay used {st["bytes_used"]} / 16384 bytes; scenery {st.get("scenery")}')
             for t, sizes in st.items():
                 if t.startswith('$'):
                     print(f'   {t}: ' + ' '.join(f'{w}x{h}{"*" if k == "new" else ""}' for w, h, k in sizes))

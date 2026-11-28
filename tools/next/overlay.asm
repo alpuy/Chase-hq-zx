@@ -6,7 +6,7 @@
 ; from here is safe. Stage-specific data (LOD remap table, expanded LOD tables
 ; and generated bitmaps) follows at DATA.
 ;
-; The builder prepends EQUs for: OVL_PAGE_BASE, K (steps per original tick)
+; The builder prepends EQUs for: OVL_PAGE_BASE, SCN_PAGE_BASE, K (steps per original tick)
 ; and includes the generated gate stubs (see build_next.py).
 
 ; Variables in 7 unused bytes of fixed RAM ($7F8D-$7F94).
@@ -53,6 +53,15 @@ EFF_VSTEP   EQU $7FDF           ; volume decrease per frame
 EFF_P       EQU $7FE0           ; (word) noise or tone period
 EFF_DP      EQU $7FE2           ; (word) period change per frame
 EFF_ON      EQU $7FE4           ; channel needs silencing when done
+FINEQ       EQU $7FE5           ; scenery level 1..30 for the object being drawn
+ORIGOFF     EQU $7FE6           ; (word) the game's own pair offset (was SMC at $91BB)
+FFRAC       EQU $7FEA           ; signed position between levels, 1/256 of a level
+SCR_PAIR    EQU $7FEB           ; 2 bytes: (offset, entry) built for the part being drawn
+SCN_C       EQU 2+2*30          ; part header: design centres
+SCN_SIGN    EQU SCN_C+30        ; then side sign, offset min, offset max
+SCN_PLIST   EQU DATA+10         ; (word) per-stage list of (address, new part) words
+MMU1_PG     EQU $7FE8           ; this stage's normal page for $2000-$3FFF
+SCN_PG      EQU $7FE9           ; this stage's scenery page (0 = none)
 AY_REG      EQU $FFFD
 AY_DATA     EQU $BFFD
 ROADBUF_OFS EQU $A240
@@ -85,7 +94,7 @@ PLAY_SPEECH EQU $8136
 ANIMATE_HERO EQU $B318           ; relocated play_speech_128k
 LOD_PTRS    EQU $5D10           ; lods_perp_car + lods_vehicles (5 words)
 
-DATA        EQU $0800           ; remap table (10 bytes) then expanded LOD tables
+DATA        EQU $0A00           ; remap table (10 bytes) then expanded LOD tables
 
             ORG $0100
 
@@ -107,6 +116,10 @@ DATA        EQU $0800           ; remap table (10 bytes) then expanded LOD table
             JP bh_wrap          ; $012A
             JP ds_wrap          ; $012D
             JP sfx_ay           ; $0130
+            JP str_q            ; $0133
+            JP part_off         ; $0136
+            JP obj_idx          ; $0139
+            JP ds_map           ; $013C
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -276,14 +289,32 @@ ldtramp:    XOR A
             INC A
             OUT (C),A           ; MMU1 = stage page + 1
             ; (now running from this stage's copy: same code, its own DATA)
+            LD (MMU1_PG),A
             LD A,(WANTED)
             CP 6
-            RET NC              ; end screen: leave its data alone
+            JR C,lt_stage
+            XOR A               ; end screen: no scenery page, leave its data
+            LD (SCN_PG),A
+            RET
+lt_stage:   ADD A,A
+            ADD A,SCN_PAGE_BASE-2
+            LD (SCN_PG),A
             LD HL,DATA
             LD DE,LOD_PTRS
             LD BC,10
             LDIR
-            RET
+            ; point the stage's roadside objects at the expanded parts
+            LD HL,(SCN_PLIST)
+lt_scn:     LD E,(HL)
+            INC HL
+            LD D,(HL)
+            INC HL
+            LD A,D
+            OR E
+            RET Z
+            LDI
+            LDI
+            JR lt_scn
 
 ; Unused: the speech now runs at 28MHz with its sample delay scaled (see
 ; build_next.py, $F38E). Kept so the jump table addresses stay put.
@@ -404,6 +435,237 @@ ay2_write:  LD BC,AY_REG
             OUT (C),E
             RET
 
+; ---------------------------------------------------------------- scenery size
+; Roadside object level 1..30 from the continuous depth (slot B minus
+; fast_counter/256): half steps up to depth 10, one per slot to 20.
+; In: B = depth slot. Out: A = level. Preserves BC, DE, HL.
+calc_q:     PUSH DE
+            LD A,B
+            CP 11
+            JR NC,cq_far
+            ADD A,A             ; 2B
+            LD D,A
+            LD A,(FAST_COUNT)
+            ADD A,64            ; round(fast_counter/128) = (fc+64) >> 7
+            LD E,2
+            JR C,cq_sub
+            LD E,0
+            BIT 7,A
+            JR Z,cq_sub
+            INC E
+cq_sub:     LD A,D
+            SUB E
+            JR Z,cq_one
+            JP P,cq_done
+cq_one:     LD A,1
+            JR cq_done
+cq_far:     ADD A,10            ; B + 10, minus one past half a slot
+            LD D,A
+            LD A,(FAST_COUNT)
+            RLCA
+            LD A,D
+            SBC A,0
+            CP 31
+            JR C,cq_done
+            LD A,30
+cq_done:    POP DE
+            RET
+
+; Replaces 'LD A,B / CP 10 / JR C / LD A,10' at $9193 (stretchy objects):
+; remember the fine level, return the game's min(B,10) for parts that are
+; not expanded.
+str_q:      CALL calc_q
+            LD (FINEQ),A
+            CALL calc_frac
+            LD (FFRAC),A
+            LD A,B
+            CP 10
+            RET C
+            LD A,10
+            RET
+
+; A = signed distance (1/256 level) from level FINEQ's exact depth to the
+; object's continuous depth; positive towards level FINEQ+1. In: B = slot.
+; Preserves BC, DE, HL.
+calc_frac:  PUSH HL
+            PUSH DE
+            LD A,(FINEQ)
+            LD E,A              ; q
+            LD A,B
+            CP 11
+            JR NC,cf_far
+            ; near: v = 256B - fc, level step 128: F = 2*(v - 128q)
+            LD H,B
+            LD L,0
+            LD A,(FAST_COUNT)
+            LD D,0
+            PUSH DE
+            LD E,A
+            OR A
+            SBC HL,DE           ; v
+            POP DE
+            LD D,E              ; 128q: q in H half
+            LD A,E
+            RRCA                ; 128q = q<<7: high byte q>>1, low byte (q&1)<<7
+            AND $80
+            LD E,A
+            LD A,D
+            SRL A
+            LD D,A
+            OR A
+            SBC HL,DE           ; v - 128q (-64..64; more if q was clamped)
+            LD A,H
+            INC A               ; H = $FF (negative)?
+            JR Z,cf_nneg
+            OR A                ; (H+1 = 1: non-negative small)
+            DEC A
+            JR NZ,cf_npos       ; H > 0: large positive
+            LD A,L
+            CP 64
+            JR NC,cf_npos
+            ADD A,A
+            JR cf_done
+cf_nneg:    LD A,L
+            CP $C0
+            JR C,cf_nlo         ; below -64
+            ADD A,A
+            JR cf_done
+cf_nlo:     LD A,$80
+            JR cf_done
+cf_npos:    LD A,$7F
+            JR cf_done
+cf_far:     ; far: v = (B+10)*256 - fc, level step 256: F = v - 256q
+            ADD A,10
+            SUB E               ; (B+10) - q: 0 or 1
+            LD H,A
+            LD L,0
+            LD A,(FAST_COUNT)
+            LD E,A
+            LD D,0
+            OR A
+            SBC HL,DE           ; -128..128
+            LD A,H
+            OR A
+            LD A,L
+            JR NZ,cf_done       ; H = $FF: negative, in range
+            CP $80
+            JR C,cf_done
+            LD A,$7F            ; +128 -> +127
+cf_done:    POP DE
+            POP HL
+            RET
+
+; Replaces 'LD BC,offset / ADD HL,BC' at $91BA. In: HL = part + 1. Expanded
+; parts (in the overlay, below $4000) use the fine level.
+part_off:   LD A,H
+            CP $40
+            JP NC,po_orig
+            ; expanded part: build (offset, entry) in SCR_PAIR, with the offset
+            ; slid towards the next level's so the object's centre moves
+            ; continuously. In: HL = part + 1. Preserves DE.
+            PUSH DE
+            DEC HL              ; HL = part
+            LD A,(FINEQ)
+            LD C,A
+            LD B,0
+            PUSH HL
+            ADD HL,BC
+            ADD HL,BC           ; part + 2q: this level's pair
+            LD A,(HL)
+            LD (SCR_PAIR),A     ; offset
+            INC HL
+            LD A,(HL)
+            LD (SCR_PAIR+1),A   ; entry
+            POP HL
+            PUSH HL
+            LD DE,SCN_C-1
+            ADD HL,DE
+            ADD HL,BC           ; -> centre[q]
+            LD D,(HL)           ; D = this level's centre
+            LD A,(FFRAC)
+            LD E,A              ; E = signed fraction
+            OR A
+            JP Z,po_done
+            JP P,po_up
+            DEC HL              ; neighbour below
+            LD A,C
+            DEC A
+            JP Z,po_done        ; no level 0
+            JP po_n
+po_up:      INC HL              ; neighbour above
+            LD A,C
+            CP 30
+            JP Z,po_done
+po_n:       LD A,(HL)
+            SUB D               ; centre difference (signed)
+            LD D,A
+            LD A,E              ; |fraction|
+            BIT 7,A
+            JP Z,po_abs
+            NEG
+po_abs:     LD C,A              ; C = |fraction| (<= 128)
+            LD A,D
+            LD L,A
+            LD H,0
+            BIT 7,A
+            JP Z,po_m
+            DEC H
+po_m:       CALL mul_frac       ; HL = diff * |fraction| / 256
+            LD D,L              ; centre shift
+            POP HL
+            PUSH HL
+            LD BC,SCN_SIGN
+            ADD HL,BC
+            LD A,(HL)           ; +1 right formula, -1 left
+            LD E,A
+            LD A,(SCR_PAIR)
+            BIT 7,E
+            JP NZ,po_left
+            ADD A,D
+            JP po_clamp
+po_left:    SUB D
+po_clamp:   INC HL
+            LD C,(HL)           ; min
+            INC HL
+            LD B,(HL)           ; max (signed compare)
+            LD E,A
+            SUB C
+            JP PE,po_ovf1
+            JP M,po_lo
+            JP po_chkmax
+po_ovf1:    JP P,po_lo
+po_chkmax:  LD A,B
+            SUB E
+            JP PE,po_ovf2
+            JP M,po_hi
+            JP po_ok
+po_ovf2:    JP P,po_hi
+po_ok:      LD A,E
+            JP po_store
+po_lo:      LD A,C
+            JP po_store
+po_hi:      LD A,B
+po_store:   LD (SCR_PAIR),A
+po_done:    POP HL
+            POP DE
+            LD HL,SCR_PAIR
+            RET
+po_orig:    LD BC,(ORIGOFF)
+            ADD HL,BC
+            RET
+
+; Replaces 'LD A,B / CP 10 / JR C / LD A,10' at $927C and $92E5 (signs and
+; other simple objects). In: B = depth, DE = part. Out: A = level index.
+obj_idx:    LD A,D
+            CP $40
+            JR NC,oi_orig
+            JP calc_q
+oi_orig:    LD A,B
+            CP 10
+            RET C
+            LD A,10
+            RET
+
 ; ---------------------------------------------------------------- objects
 ; Replaces 'CALL build_height_table' in ml_loop: first lay the road and the
 ; objects out once more at fast_counter phase 0 and keep the object pairs in
@@ -454,13 +716,13 @@ bh_wrap:    LD A,(FAST_COUNT)
 ; road_buffer_offset change since they were taken.
 ds_wrap:    LD A,(OP_VALID)
             OR A
-            JP Z,DRAW_SCENE
+            JP Z,ds_map
             LD A,(OP_RB)
             LD B,A
             LD A,(ROADBUF_OFS)
             SUB B               ; d = slots advanced since
             CP 3
-            JP NC,DRAW_SCENE
+            JP NC,ds_map
             LD B,38             ; words to do: 38, or 36 when d = 2
             CP 2
             JR NZ,ds_cnt
@@ -506,7 +768,27 @@ lo_loop:    PUSH BC
             DJNZ lo_loop
             LD A,SLOT3_PG
             CALL set_mmu3
-            JP DRAW_SCENE
+            ; fall through
+; draw_scene_objects with this stage's scenery page (expanded roadside object
+; parts) in $2000-$3FFF; nothing outside the drawing reads those parts.
+ds_map:     LD A,(SCN_PG)
+            OR A
+            JP Z,DRAW_SCENE
+            CALL set_mmu1
+            CALL DRAW_SCENE
+            LD A,(MMU1_PG)
+            ; fall through
+; MMU1 (NextReg $51, $2000-$3FFF) = page A. Preserves BC, DE, HL.
+set_mmu1:   PUSH BC
+            LD BC,NEXTREG_SEL
+            PUSH AF
+            LD A,$51
+            OUT (C),A
+            INC B
+            POP AF
+            OUT (C),A
+            POP BC
+            RET
 
 ; 1px hysteresis on a drawn object x. In: HL = new value v, IX = its
 ; destination in PAIRS. State per physical road slot (road_buffer_offset +

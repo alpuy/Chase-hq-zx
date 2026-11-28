@@ -101,7 +101,7 @@ midiendo con un simulador qué memoria escribe cada una:
 - **`move_hero_car`** se ejecuta una vez por tick, pero su cambio en
   `road_pos` (giro y empuje de las curvas) se reparte en los 5 frames. Al
   llegar el siguiente tick la posición es exactamente la original.
-- Las variables nuevas ocupan $7F8D-$7FE4, dentro de 115 bytes que el
+- Las variables nuevas ocupan $7F8D-$7FEC, dentro de 115 bytes que el
   desensamblado marca como no usados y que el juego no toca en una sesión
   completa registrada.
 
@@ -223,6 +223,50 @@ Las tablas ajustadas se derivan de tu build y no se suben al repositorio.
 Los choques con coches y escenario se comprueban solo en la fase 0, como en
 el original, pero sobre posiciones que ya no coinciden al píxel. Por eso las
 partidas divergen tras un choque.
+
+
+## Escalado de árboles, arbustos, postes y farolas
+
+**Cómo lo hacía el juego.** Cada pieza de escenario tiene una tabla de tamaños
+(LOD) y 10 pares (desplazamiento horizontal, sprite), uno por profundidad.
+- Las profundidades van de dos en dos, así que hay unos 5 tamaños.
+- Todo lo que está más allá de la profundidad 10 usa el más pequeño.
+- La profundidad es el número entero de casilla, así que el tamaño solo cambia
+  al cruzar de casilla (cada 12-24 frames).
+- El desplazamiento ancla el borde del sprite más cercano a la carretera, así
+  que el otro borde salta al cambiar de tamaño.
+
+**Ahora:**
+1. **Profundidad continua.** Casilla − `fast_counter`/256, convertida en
+   30 niveles: medio paso hasta la profundidad 10 y uno por casilla de 11 a 20
+   (`calc_q`, `calc_frac`). Ganchos en $9193, $91BA, $927C y $92E5.
+2. **Más tamaños.** La build amplía cada pieza (`scenery_parts`,
+   `expand_part`). Los sprites originales se usan en su profundidad y entre
+   ellos se generan intermedios: altura interpolada en 1/profundidad,
+   reducción con filtro de caja, enmascarados y con su versión desplazada
+   4 px. Una caché por fase evita repetir sprites que comparten la izquierda y
+   la derecha. Cada fase tiene una página de 8 KB más para esto (bancos
+   14-18), mapeada en $2000-$3FFF solo mientras se dibujan los objetos
+   (`ds_map`, también en la demo y en la escena de escape). Si una pieza no
+   cabe con sprites nuevos, se amplía con los originales y conserva los puntos
+   1 y 3; afecta a 2 piezas de la fase 3 y a 3 de la fase 5.
+3. **Centro anclado.** Cada nivel guarda la posición prevista del centro del
+   contenido del sprite. Al dibujar, `part_off` desliza el desplazamiento
+   hacia el del nivel vecino según la fracción de profundidad y lo entrega en
+   un par temporal en RAM, así que el centro avanza de forma continua. El
+   centro se calcula con los píxeles reales y según el lado (izquierdo o
+   derecho) que dibuja cada pieza. Las señales (rutinas simples) usan los
+   niveles, pero todavía sin este deslizamiento.
+
+**Medido** (1000 frames, fase 1):
+- cambios de tamaño cada 8,5 frames de mediana frente a 24, siempre de 1 px
+  de altura (antes hasta 2);
+- quiebros grandes del centro (segunda diferencia ≥ 5 px): de 149 a 36;
+- la partida coincide con la de 10 fps, porque solo cambia el dibujo;
+- trabajo por frame: media 0,80, máximo 0,96; ningún frame se pasa.
+
+Al cargar cada fase, `ldtramp` redirige los punteros de pieza de sus flujos y
+tablas de objetos a las piezas ampliadas, con una lista que genera la build.
 
 ## Riesgos pendientes de probar en una Next real o en un emulador
 
