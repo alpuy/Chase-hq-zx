@@ -374,6 +374,46 @@ rutina original en la fase 0 y, en los demás frames, `turbo_draw`, que dibuja
 los mismos iconos (el último con el fotograma de giro que eligió el juego)
 sin tocar el estado del juego.
 
+**Coches: tamaño y posición continuos.** La distancia de un coche (byte entero
+`IX+1` y fracción `IX+4`) avanza de forma continua, pero el entero sube y baja
+una unidad cuando se cruzan el avance de la carretera (`fast_counter`) y el
+del propio coche. El juego elegía el tamaño con ese entero, así que el coche
+se agrandaba y achicaba (9→10→9, 8→9→8…), y además solo tenía 11 tamaños, con
+todos los coches a más de 10 posiciones iguales.
+- `lodptr` calcula la profundidad real a la que se dibuja,
+  t = D − 1 − (fracción + `fast_counter`)/256, y con ella el nivel (`car_q`):
+  31 niveles, por medias posiciones hasta 10 y por posiciones enteras hasta
+  20, como los objetos de borde.
+- Las tablas de vehículo pasan a 31 entradas. Los tamaños nuevos siguen la
+  perspectiva del juego más allá de la posición 10.
+- Medido sobre un coche que se acerca: el nivel baja de 19 a 1 sin volver
+  atrás nunca.
+
+**Coches: sin vaivén lateral.** Su x salía de los bordes de la carretera en
+la fila de pantalla de su profundidad, que varían unos píxeles de un frame a
+otro. Para dibujar (las colisiones ya se han comprobado), `hz_smooth`, en
+`ds_wrap`, toma los bordes de los pares de objetos ya suavizados, interpolados
+por la fracción de distancia. Una histéresis por coche ignora pasos de 1-2 px
+contra la dirección en que se movía. En una aproximación medida, los cambios
+de dirección bajan de unos 20 a 1.
+
+**Bifurcaciones.** Con la bifurcación a la vista o en curso, la copia de
+fase 0 que usa el suavizado de objetos no coincide con la geometría, que
+cambia al acercarse, y los postes oscilaban 15-20 px en cada paso de la
+carretera. En ese tramo se dibujan con los pares del propio juego (±3-6 px).
+
+**Postes finos.** Al reducir por vecino más próximo se perdían columnas de
+1 px, como los lados de los postes o el mástil de las farolas, en algunos
+tamaños. `scale_nearest` ahora, al reducir:
+- da prioridad, en el bloque de origen que cubre cada píxel, a los bordes
+  exteriores de la fila;
+- si el punto elegido es transparente, usa lo que haya de sólido en ese
+  bloque.
+
+La partida coincide con la versión anterior, y el trabajo máximo por frame
+sigue en 0,946. Los coches ocupan ahora unos 14-17 KB por fase en las páginas
+de escenario: en total 65 de las 67 páginas.
+
 ## Riesgos pendientes de probar en una Next real o en un emulador
 
 Esto **no se ha probado en un emulador de Next**: compilar ZEsarUX en esta

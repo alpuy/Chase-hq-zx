@@ -11,7 +11,8 @@
 
 ; Variables in 7 unused bytes of fixed RAM ($7F8D-$7F94).
 LOCKN       EQU $7F8D           ; frames per game tick (frame lock)
-DFULL       EQU $7F8E           ; full-resolution hazard depth 0..10
+DFULL       EQU $7F8E           ; hazard depth 0..10 (the original's, before halving)
+CAR_LEVELS  EQU 31              ; vehicle LOD levels (see car_q)
 WRAPS       EQU $7F8F           ; frame wraps counted in this tick
 LINE0       EQU $7F90           ; (word) raster line where ticks start
 PREVLINE    EQU $7F92           ; (word) last raster line seen
@@ -71,6 +72,7 @@ DRAW_SCENE  EQU $8F5F
 FAST_COUNT  EQU $A23F
 PAIRS       EQU $EAB0           ; layout_objects' 20 (x, x) pairs, nearest slot last
 PAIRS_LEN   EQU 80
+HZ_LAST     EQU $6060           ; hz_smooth: 6 x (x word, direction), scratch page
 SCRATCH_PG  EQU 28              ; spare 8K Next page (bank 14, kept out of the scenery pool) mapped at $6000 while copying
 SLOT3_PG    EQU 11              ; normal page in slot 3 ($6000-$7FFF): bank 5 upper half
 BUILD_HGT   EQU $CD3A
@@ -257,32 +259,71 @@ ls_ok:      LD (DFULL),A
             RET
 
 ; Replaces $AEF6-$AEFC: HL = hazard's LOD table + offset. Tables below $4000
-; are our 11-entry ones (plus their bitmaps' page) and use the full depth; anything else (tumbleweeds,
-; barriers, the attract demo's stage) keeps the original halved index.
+; are ours: CAR_LEVELS entries by continuous depth (as the scenery: half slots
+; to 10, then whole slots to 20) and the page of their bitmaps; anything else
+; (tumbleweeds, barriers, the attract demo's stage) keeps the original index.
 lodptr:     LD H,(IX+$0A)
             LD L,(IX+$09)
             LD A,H
             CP $40
             JR NC,lp_orig
             PUSH DE
-            LD DE,77            ; the table's bitmaps live in the scenery page
-            ADD HL,DE           ; named after its 11 entries: map it at
+            LD DE,CAR_LEVELS*7  ; the table's bitmaps live in the scenery page
+            ADD HL,DE           ; named after its entries: map it at
             LD A,(HL)           ; $2000-$3FFF (ds_map restores the normal one)
             CALL set_mmu1
             OR A
             SBC HL,DE
-            LD A,(DFULL)
+            PUSH HL
+            CALL car_q          ; A = level
+            POP HL
             LD E,A
             ADD A,A
             ADD A,A
             ADD A,A
-            SUB E
+            SUB E               ; 7 * level
             LD E,A
             LD D,0
             ADD HL,DE
             POP DE
             RET
 lp_orig:    ADD HL,DE
+            RET
+
+; Level 0..30 for a hazard's continuous depth t = D - 1 - (fraction +
+; fast_counter)/256, the depth it is actually drawn at (advance_hazard puts it
+; at D - fraction/256 in the height table, which scrolls by fast_counter).
+; The original used D - 1, and D alone steps up and down by one as the road
+; and the car move: the size went big-small-big. q = round(2t) up to t = 10,
+; then 20 + round(t - 10). Uses HL, DE.
+car_q:      LD H,(IX+$01)
+            DEC H
+            LD L,0
+            LD D,0
+            LD E,(IX+$04)
+            OR A
+            SBC HL,DE
+            LD A,(FAST_COUNT)
+            LD E,A
+            SBC HL,DE
+            JR C,cr_zero
+            LD A,H
+            CP 10
+            JR NC,cr_far
+            LD DE,64            ; (t*256 + 64) >> 7
+            ADD HL,DE
+            ADD HL,HL
+            LD A,H
+            RET
+cr_far:     ADD A,10            ; 20 + (t - 10) = 10 + H, +1 past half a slot
+            BIT 7,L
+            JR Z,cr_f1
+            INC A
+cr_f1:      CP CAR_LEVELS
+            RET C
+            LD A,CAR_LEVELS-1
+            RET
+cr_zero:    XOR A
             RET
 
 ; Replaces both 'CALL load_stage' in main_loop: load, switch the overlay to
@@ -1024,6 +1065,13 @@ bh_wrap:    LD A,(FAST_COUNT)
 ds_wrap:    LD A,(OP_VALID)
             OR A
             JP Z,ds_map
+            ; at a fork the road's geometry changes as it comes closer, so
+            ; the phase-0 copy does not match: draw the game's own pairs
+            LD A,($A265)        ; fork_visible
+            LD B,A
+            LD A,($A269)        ; fork_in_progress
+            OR B
+            JP NZ,ds_map
             LD A,(OP_RB)
             LD B,A
             LD A,(ROADBUF_OFS)
@@ -1073,9 +1121,144 @@ lo_loop:    PUSH BC
             POP HL
             POP BC
             DJNZ lo_loop
+            CALL hz_smooth      ; (its filter state is in the scratch page)
             LD A,SLOT3_PG
             CALL set_mmu3
-            ; fall through
+            JP ds_map
+; Hazards (cars, barriers, the perp) take their screen x from the road edges
+; at the screen row of their depth, which jitter by a few pixels from frame to
+; frame. For drawing only (collisions have been checked by now), take the
+; road edges from the object pairs instead, just made smooth above: slot D's
+; pair (index 20 - D, right then left word) towards the next one by the
+; distance fraction, then the hazard's position across the road. Same result
+; as the game's within a pixel or two, without the jitter.
+hz_smooth:  PUSH IY
+            LD IY,HZ_LAST
+            LD IX,$A188
+            LD B,6
+hzs_loop:   PUSH BC
+            LD A,(IX+$00)
+            OR A
+            JR Z,hzs_off
+            LD A,(IX+$01)       ; D
+            CP 2
+            JR C,hzs_next
+            CP 21
+            JR NC,hzs_next
+            LD C,A
+            LD A,20
+            SUB C
+            ADD A,A
+            ADD A,A
+            LD E,A
+            LD D,0
+            LD HL,PAIRS
+            ADD HL,DE           ; -> slot D's (right, left)
+            LD C,(IX+$04)       ; fraction: towards slot D-1 (4 bytes on)
+            CALL hzs_edge       ; DE = right edge, HL -> left word
+            PUSH DE
+            CALL hzs_edge       ; DE = left edge
+            POP HL              ; right
+            OR A
+            SBC HL,DE           ; width
+            SRA H
+            RR L                ; /2 so width * position fits 16 bits
+            LD C,(IX+$05)       ; position across the road, 0..255
+            CALL mul_frac
+            ADD HL,HL
+            ADD HL,DE
+            CALL hzs_hyst
+            LD (IX+$02),L
+            LD (IX+$03),H
+hzs_next:   LD DE,20
+            ADD IX,DE
+            LD DE,3
+            ADD IY,DE
+            POP BC
+            DJNZ hzs_loop
+            POP IY
+            RET
+hzs_off:    LD (IY+$02),0       ; free slot: no direction yet
+            JR hzs_next
+
+; Per hazard slot (IY: last x drawn, last direction): a step of 1-2 px
+; against the direction it last moved in is dropped (the edges still wobble
+; that much), anything else is taken. In/out: HL = x. Uses DE, A.
+hzs_hyst:   LD E,(IY+$00)
+            LD D,(IY+$01)
+            LD A,(IY+$02)
+            OR A
+            JR Z,hh_take        ; first sight
+            PUSH HL
+            OR A
+            SBC HL,DE           ; step
+            LD A,H
+            INC A               ; H = $FF: -256..-1
+            JR Z,hh_neg
+            OR A
+            DEC A               ; (back to H)
+            JR NZ,hh_take2      ; large positive
+            LD A,L
+            OR A
+            JR Z,hh_same
+            CP 3
+            JR NC,hh_take2
+            LD A,(IY+$02)
+            CP $FF              ; moving left: drop a small step right
+            JR Z,hh_keep
+            JR hh_take2
+hh_neg:     LD A,L
+            CP $FE              ; -1 or -2
+            JR C,hh_take2
+            LD A,(IY+$02)
+            CP 1                ; moving right: drop a small step left
+            JR Z,hh_keep
+hh_take2:   POP HL
+hh_take:    PUSH HL
+            OR A
+            SBC HL,DE
+            LD A,1
+            JR Z,hh_dir0
+            BIT 7,H
+            JR Z,hh_dir
+            LD A,$FF
+            JR hh_dir
+hh_dir0:    LD A,(IY+$02)       ; no move: keep the direction
+            OR A
+            JR NZ,hh_dir
+            LD A,1
+hh_dir:     LD (IY+$02),A
+            POP HL
+            LD (IY+$00),L
+            LD (IY+$01),H
+            RET
+hh_same:    POP HL
+            RET
+hh_keep:    POP HL
+            EX DE,HL            ; draw where it was
+            RET
+
+; DE = word at HL + (word at HL+4 - word at HL) * C / 256; HL += 2.
+hzs_edge:   LD E,(HL)
+            INC HL
+            LD D,(HL)
+            INC HL
+            PUSH HL
+            INC HL
+            INC HL
+            LD A,(HL)
+            INC HL
+            LD H,(HL)
+            LD L,A
+            OR A
+            SBC HL,DE
+            CALL mul_frac
+            ADD HL,DE
+            EX DE,HL
+            POP HL
+            RET
+
+
 ; draw_scene_objects; expanded roadside object parts live in scenery pages
 ; mapped at $2000-$3FFF one part at a time while drawing, so restore after.
 ds_map:     CALL DRAW_SCENE     ; (part_sel/obj_idx map each part's page)

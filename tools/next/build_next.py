@@ -33,6 +33,7 @@ SCN_PAGE_BASE = SCRATCH_PAGE + 1
 SCN_PAGE_LAST = 95                # bank 47: the NEX stays in 768K mode
 SCN_COMPOSE = True     # stretchy objects drawn as one uniformly scaled sprite
 COMPS, COMP_PLACE = {}, {}
+CAR_LEVELS = 31       # vehicle LOD levels (overlay car_q)
 PLOT_PX = 128         # widest masked sprite (wide plotters in the overlay)
 CAR_FROMNEAR = True   # vehicle sizes scaled from the nearest drawing...
 CAR_NEAR_MIN = 0.5    # ...down to this fraction of its height
@@ -146,16 +147,43 @@ def scale(rows, src_w, src_h, dst_w, dst_h):
 
 def scale_nearest(rows, src_w, src_h, dst_w, dst_h):
     """Point-sample 1-bit (pixel, opaque) rows: keeps dither patterns and hard
-    edges instead of averaging them into blobs."""
+    edges instead of averaging them into blobs. When shrinking, the columns
+    that hold a row's outer edges (its first and last solid pixels) always
+    win the block they fall in, so posts keep both sides at every size; and a
+    sample that lands on a see-through pixel takes anything solid in its
+    block (ink first), so 1 px posts, arms and wires do not drop out."""
     out = []
+    shrink = src_w > dst_w or src_h > dst_h
+    edges = []
+    for px, op in rows:
+        solid = [x for x in range(src_w) if op[x]]
+        edges.append((solid[0], solid[-1]) if solid else (None, None))
     for ty in range(dst_h):
         sy = min(src_h - 1, int((ty + 0.5) * src_h / dst_h))
-        px, op = rows[sy]
+        y0 = int(ty * src_h / dst_h)
+        y1 = max(y0 + 1, min(src_h, int((ty + 1) * src_h / dst_h)))
+        lx, rx = edges[sy]
         prow, orow = [], []
         for tx in range(dst_w):
             sx = min(src_w - 1, int((tx + 0.5) * src_w / dst_w))
-            prow.append(px[sx])
-            orow.append(op[sx])
+            x0 = int(tx * src_w / dst_w)
+            x1 = max(x0 + 1, min(src_w, int((tx + 1) * src_w / dst_w)))
+            if shrink and lx is not None and x0 <= lx < x1:
+                sx = lx
+            elif shrink and rx is not None and x0 <= rx < x1:
+                sx = rx
+            p, o = rows[sy][0][sx], rows[sy][1][sx]
+            if not o and shrink:
+                best = None
+                for yy in range(y0, y1):
+                    rp, ro = rows[yy]
+                    for xx in range(x0, x1):
+                        if ro[xx] and (best is None or (rp[xx] and not best[0])):
+                            best = (rp[xx], 1)
+                if best:
+                    p, o = best
+            prow.append(p)
+            orow.append(o)
         out.append((prow, orow))
     return out
 
@@ -176,22 +204,27 @@ def encode_masked(rows, content_w, box_bytes, xoff):
     return data
 
 
+def car_depths():
+    """Depth (0-based, as the original LOD index before halving) of each of
+    the CAR_LEVELS vehicle levels: half slots to 10, then whole slots."""
+    return [0] + [level_depth(q) for q in range(1, CAR_LEVELS)]
+
+
 def target_heights(entries):
-    """Heights for depth 0..10. Original entries sit at even depths; repeated
-    bitmaps are not real anchors, so interpolate log(height) between the
-    distinct ones and extrapolate past the last."""
+    """Heights for every car level. Original entries sit at even depths;
+    repeated bitmaps are not real anchors, so interpolate log(height) between
+    the distinct ones, and past depth 10 shrink with the game's perspective."""
     anchors = []
     prev = None
     for i, e in enumerate(entries):
         if e['bmp'] != prev:
             anchors.append((2 * i, e))
         prev = e['bmp']
-    hs = []
-    for d in range(11):
+
+    def h_at(d):
         exact = [e for ad, e in anchors if ad == d]
         if exact:
-            hs.append((d, exact[0]['h'], exact[0]))
-            continue
+            return exact[0]['h'], exact[0]
         before = [(ad, e) for ad, e in anchors if ad < d]
         after = [(ad, e) for ad, e in anchors if ad > d]
         (d0, e0) = before[-1]
@@ -201,8 +234,16 @@ def target_heights(entries):
             (d1, e1) = (d0, e0)
             (d0, e0) = before[-2] if len(before) > 1 else (d0 - 2, {'h': e0['h'] * 1.4})
         t = (d - d0) / (d1 - d0)
-        h = math.exp(math.log(e0['h']) + t * (math.log(e1['h']) - math.log(e0['h'])))
-        hs.append((d, max(3, round(h)), None))
+        return math.exp(math.log(e0['h']) + t * (math.log(e1['h']) - math.log(e0['h']))), None
+
+    h10 = h_at(10)[0]
+    hs = []
+    for d in car_depths():
+        if d <= 10:
+            h, e = h_at(d)
+        else:                       # slot d + 1 against slot 11
+            h, e = h10 * yscale(None, d + 1) / yscale(None, 11), None
+        hs.append((d, max(3, round(h)) if e is None else h, e))
     # keep it monotone non-increasing
     out = []
     last = 10 ** 9
@@ -215,7 +256,7 @@ def target_heights(entries):
 
 
 def expand_table(mem, table_addr, base_addr, blob):
-    """Return (11*7-byte table, stats). New bitmaps are appended to blob, which
+    """Return (CAR_LEVELS*7-byte table, stats). New bitmaps are appended to blob, which
     starts at overlay address base_addr."""
     entries = sd.read_lod_table(mem, table_addr)
     plan, anchors = target_heights(entries)
@@ -698,7 +739,8 @@ def build_overlay(code, mem, stage):
     # vehicle tables (11 entries + the page of their new bitmaps) stay here;
     # the bitmaps go to a scenery page, mapped by lodptr while a car is drawn
     tables_at = DATA + 16
-    blob_at = tables_at + 78 * len(uniq)
+    tstride = 7 * CAR_LEVELS + 1
+    blob_at = tables_at + tstride * len(uniq)
     blob = bytearray()
     newaddr = {}
     for i, p in enumerate(uniq):
@@ -709,9 +751,10 @@ def build_overlay(code, mem, stage):
         bits = bytearray()
         t, sizes = expand_table(mem, p, base, bits)
         pg[1][base - SCN_ORG:base - SCN_ORG + len(bits)] = bits
-        a = tables_at + 78 * i
-        ovl[a:a + 77] = t
-        ovl[a + 77] = pg[0]
+        a = tables_at + tstride * i
+        assert len(t) == 7 * CAR_LEVELS
+        ovl[a:a + len(t)] = t
+        ovl[a + len(t)] = pg[0]
         newaddr[p] = a
         stats[f'${p:04X}'] = sizes
         stats.setdefault('car_bytes', 0)
