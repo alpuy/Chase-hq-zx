@@ -436,14 +436,22 @@ dentro de cada posición de la carretera con 8 pasos (los 3 bits altos de
 `persp_x_delta_left`), y el último no encaja con el primero de la posición
 siguiente. A 50 fps, un borde en una fila de pantalla avanzaba 3-5 px por
 frame y retrocedía 2-4 px en cada cambio de posición. `rd_wrap`, en vez de la
-llamada a `draw_road`, compara cada par de filas con lo dibujado en el frame
-anterior: un retroceso de hasta 4 px contra la dirección en que se movía
-desplaza la fila (bordes, líneas de carril y línea central, tablas
-`$E8`-`$EC`) a donde estaba. No se deshace: los coches y los objetos se
-colocan después sobre la carretera tal como se ve, y las tablas se rehacen
-en cada frame. En las bifurcaciones no se aplica. En 500 frames con curvas,
-los retrocesos de 2 px o más bajan de 926 a 174, y los de 4 px o más de 61
-a 24. Se desactiva con `--no-road-filter`.
+llamada a `draw_road` en `ml_loop`, compara el centro de cada par de filas
+con el dibujado en el frame anterior.
+- Si al menos un tercio de las filas de la carretera retroceden 1-4 px contra
+  la dirección en que se movían, este frame no redibuja el fondo. Repone por
+  DMA la copia limpia del frame anterior (carretera, arcenes y horizonte, sin
+  objetos), guardada en la página 95 después de cada `draw_road`. Guardarla
+  cuesta ~0,03 frames, y reponerla es más barato que dibujar.
+- Nunca se mantiene dos frames seguidos, ni en una bifurcación, ni sin copia
+  del frame justo anterior.
+- Es una sola decisión para toda la carretera. Una primera versión decidía
+  por pares de filas y desplazaba solo esos pares: las líneas de carril
+  quedaban partidas en escalones, que parecían tearing.
+
+En 500 frames con curvas, los retrocesos de 2 px o más de los bordes
+dibujados bajan de 1251 a 256, y los de 4 px o más de 43 a 25. Se desactiva
+con `--no-road-filter`.
 
 **Copia de la zona de juego con el DMA de la Next.** `send_playfield`
 copiaba 128 filas de 30 bytes con POP/PUSH (~0,1 frame). En el buffer
@@ -460,12 +468,11 @@ de la pantalla coincide con el buffer igual que con la copia original. El
 DMA lo emula `next_harness.py` (puerto `$6B`: WR0, WR1, WR2, WR4 y enable;
 la CPU se para 4 T por byte). Se desactiva con `--no-dma`.
 
-Con las dos cosas, el trabajo máximo por frame es de 0,84, 0,87, 0,96, 0,98
-y 0,89 en las fases 1 a 5. La partida ya no coincide frame a frame con la
+Con las dos cosas, el trabajo máximo por frame en carrera es de 0,89, 0,91,
+0,97, 1,00 y 0,91 en las fases 1 a 5. La partida ya no coincide frame a frame con la
 versión anterior, por dos motivos. La transición de entrada de cada fase ya
 no se pasa de tiempo, así que el bloqueo de frames no recupera en el mismo
-sitio. Y los coches toman la x de los bordes tal como se dibujan, con hasta
-2 px de diferencia.
+sitio. Y un frame que repone el fondo cuesta menos que uno que lo dibuja.
 
 ## Riesgos pendientes de probar en una Next real o en un emulador
 

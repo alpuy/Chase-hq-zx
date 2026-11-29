@@ -79,7 +79,11 @@ SLOT3_PG    EQU 11              ; normal page in slot 3 ($6000-$7FFF): bank 5 up
 BUILD_HGT   EQU $CD3A
 LAYOUT_ROAD EQU $B9F4
 DRAW_ROAD   EQU $C452
-RD_ST       EQU $6200           ; (scratch page) rd_wrap: 52 x (sum, direction, shift)
+RD_ST       EQU $6200           ; (scratch page) rd_wrap: 52 x 8 bytes
+RD_PAGE     EQU 95              ; 8K page (bank 47) holding the last clean background
+RD_SEQ      EQU $7FF1           ; rd_wrap: frame count, count of the kept copy, copy valid
+RD_SAVSEQ   EQU $7FF2
+RD_SAVED    EQU $7FF3
 LAYOUT_OBJ  EQU $A579
 SCROLL_HOR  EQU $B848
 MOVE_HERO   EQU $B063
@@ -1097,98 +1101,199 @@ dma_rows:   ; (back buffer, screen) of pixel row 0 of each char row
 
 ; Replaces 'CALL draw_road' in ml_loop. The game animates the road's curves
 ; within a slot in 8 steps from tables that do not quite meet the next slot,
-; so at 50 fps the edges at a given screen row creep on and then step back by
-; 1-4 px each slot. For drawing only: per pair of rows, a small step back
-; against the way that row was moving shifts the row (outer edges, lane
-; lines, centre line) back to where it was. The rows stay so for the rest of
-; the frame: the cars (advance_hazards) and objects (layout_objects) placed
-; on the road afterwards then sit on the road as drawn; the tables are laid
-; out afresh every frame. Not at forks (two roads).
-rd_wrap:    LD A,($A265)
+; so at 50 fps the road edges creep on and then step back by 1-4 px at each
+; slot. When a third of the road's rows would step back like that (against
+; the way each was moving), this frame shows last frame's background again
+; instead: a clean copy of it (road, verges, horizon; no objects yet) is
+; kept in RD_PAGE after each draw_road and put back by zxnDMA (~0.03 frame,
+; less than drawing). Never two frames running, never across a fork or a
+; frame without a copy. Rows (RD_ST, 8 bytes per pair of rows): last drawn
+; centre*2, direction, -, this frame's centre*2, flags (1 on the road, 2
+; would step back), new direction.
+rd_wrap:    LD HL,RD_SEQ
+            INC (HL)
+            LD A,($A265)
             LD B,A
             LD A,($A269)
             OR B
-            JP NZ,DRAW_ROAD
-            LD A,SCRATCH_PG
+            JR Z,rd_go
+            XOR A
+            LD (RD_SAVED),A     ; a fork: no copy to go back to
+            JP DRAW_ROAD
+rd_go:      LD A,SCRATCH_PG
             CALL set_mmu3
+            LD BC,0             ; B = rows stepping back, C = road rows
             LD IY,RD_ST
             LD L,$30
-rd_row:     LD (IY+$03),0
+rd_row:     LD (IY+$06),0
             LD H,$E8
             LD E,(HL)
             INC L
             LD D,(HL)           ; DE = left edge
             LD H,$EC
-            LD B,(HL)
+            LD A,(HL)
             DEC L
-            LD C,(HL)           ; BC = right edge
-            LD A,D
-            ADD A,2
-            AND $FC
-            JP NZ,rd_bad        ; not a road row
-            LD A,B
+            CP $FE              ; right edge high byte $FE..$01?
+            JR NC,rd_r
+            CP 2
+            JP NC,rd_bad        ; not a road row
+rd_r:       LD A,D
             ADD A,2
             AND $FC
             JP NZ,rd_bad
             PUSH HL
-            LD H,B
-            LD L,C
+            PUSH BC
+            LD B,(HL)
+            INC L
+            LD A,(HL)
+            LD H,A
+            LD L,B              ; HL = right edge
             ADD HL,DE           ; twice the row's centre
-            LD B,H
-            LD C,L
+            LD (IY+$04),L
+            LD (IY+$05),H
             LD E,(IY+$00)
             LD D,(IY+$01)
             OR A
             SBC HL,DE           ; step since last drawn
-            LD A,(IY+$02)
-            OR A
-            JP Z,rd_acc
-            JP M,rd_dneg
-            LD A,H              ; moving right: hold a step of -1..-4 px
-            INC A
-            JP NZ,rd_acc
-            LD A,L
-            CP $F8
-            JP C,rd_acc
-            JP rd_hold
-rd_dneg:    LD A,H              ; moving left: hold a step of 1..4 px
-            OR A
-            JP NZ,rd_acc
-            LD A,L
-            OR A
-            JP Z,rd_acc
-            CP 9
-            JP NC,rd_acc
-rd_hold:    XOR A
-            SUB L
-            SRA A               ; shift = -step/2
-            POP HL
-            JP Z,rd_next
-            LD (IY+$03),A
-            CALL rd_shift
-            JP rd_next
-rd_acc:     LD A,H
+            LD C,1              ; flags: on the road
+            LD A,H
             OR L
-            JP Z,rd_acc2
+            LD (IY+$07),A       ; new direction: 0 if no move
+            JR Z,rd_f
             LD A,1
             BIT 7,H
-            JP Z,rd_setd
+            JR Z,rd_nd
             LD A,$FF
-rd_setd:    LD (IY+$02),A
-rd_acc2:    LD (IY+$00),C
-            LD (IY+$01),B
-            POP HL
+rd_nd:      LD (IY+$07),A
+            LD A,H              ; a step of 1-4 px against the direction?
+            OR A
+            JR Z,rd_p
+            INC A
+            JR NZ,rd_f
+            LD A,L
+            CP $F8
+            JR C,rd_f
+            JR rd_sm
+rd_p:       LD A,L
+            CP 9
+            JR NC,rd_f
+rd_sm:      LD A,(IY+$07)
+            XOR (IY+$02)
+            CP $FE              ; 1 vs $FF either way
+            JR NZ,rd_f
+            SET 1,C
+rd_f:       LD (IY+$06),C
+            LD A,C
+            POP BC
+            INC C
+            BIT 1,A
+            JR Z,rd_n0
+            INC B
+rd_n0:      POP HL
             JP rd_next
 rd_bad:     LD (IY+$02),0
-rd_next:    LD DE,4
+rd_next:    LD DE,8
             ADD IY,DE
             LD A,L
             ADD A,4
             LD L,A
             JP NC,rd_row
+            ; go back to last frame's background if a third of the road's
+            ; rows would step back and that copy is from last frame
+            LD A,SLOT3_PG       ; (the counters live in the normal page)
+            CALL set_mmu3
+            LD A,C
+            OR A
+            JR Z,rd_new
+            LD A,B
+            ADD A,A
+            ADD A,B
+            LD B,A              ; 3 * back
+            LD A,C
+            DEC A
+            CP B                ; rows - 1 < 3 * back ?
+            JR NC,rd_new
+            LD A,(RD_SAVED)
+            OR A
+            JR Z,rd_new
+            LD A,(RD_SEQ)
+            DEC A
+            LD HL,RD_SAVSEQ
+            CP (HL)
+            JR NZ,rd_new
+            ; keep: background from RD_PAGE; centres and directions as they were
+            LD A,RD_PAGE
+            CALL set_mmu3
+            LD HL,$6000
+            LD DE,$F000
+            CALL rd_dma
+            LD A,SLOT3_PG
+            JP set_mmu3
+rd_new:     LD A,SCRATCH_PG     ; accept this frame's road
+            CALL set_mmu3
+            LD IY,RD_ST
+            LD B,52
+rd_acc:     BIT 0,(IY+$06)
+            JR Z,rd_nx2
+            LD A,(IY+$07)
+            OR A
+            JR Z,rd_acc2
+            LD (IY+$02),A
+rd_acc2:    LD A,(IY+$04)
+            LD (IY+$00),A
+            LD A,(IY+$05)
+            LD (IY+$01),A
+rd_nx2:     LD DE,8
+            ADD IY,DE
+            DJNZ rd_acc
             LD A,SLOT3_PG
             CALL set_mmu3
-            JP DRAW_ROAD
+            CALL DRAW_ROAD
+            LD A,RD_PAGE        ; keep a clean copy of it
+            CALL set_mmu3
+            LD HL,$F000
+            LD DE,$6000
+            CALL rd_dma
+            LD A,SLOT3_PG
+            CALL set_mmu3
+            LD A,(RD_SEQ)
+            LD (RD_SAVSEQ),A
+            LD A,1
+            LD (RD_SAVED),A
+            RET
+
+; zxnDMA: copy 4K from HL to DE (continuous, 2-cycle reads and writes).
+rd_dma:     LD BC,NEXTREG_SEL   ; (B = $24: any; only C matters below)
+            LD C,$6B
+            LD A,$83            ; disable
+            OUT (C),A
+            LD A,$7D            ; WR0: A -> B, port A address, length
+            OUT (C),A
+            OUT (C),L
+            OUT (C),H
+            XOR A
+            OUT (C),A           ; length $1000
+            LD A,$10
+            OUT (C),A
+            LD A,$54            ; WR1: port A memory, incrementing, 2-cycle
+            OUT (C),A
+            LD A,$02
+            OUT (C),A
+            LD A,$50            ; WR2: port B memory, incrementing, 2-cycle
+            OUT (C),A
+            LD A,$02
+            OUT (C),A
+            LD A,$AD            ; WR4: continuous, port B address
+            OUT (C),A
+            OUT (C),E
+            OUT (C),D
+            LD A,$82            ; WR5: stop at the end of the block
+            OUT (C),A
+            LD A,$CF            ; load
+            OUT (C),A
+            LD A,$87            ; enable
+            OUT (C),A
+            RET
 
 ; Add A (signed) to rows L and L+2 of the five boundary tables ($E8xx-$ECxx).
 ; Preserves L.
