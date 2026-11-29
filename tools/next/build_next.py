@@ -33,13 +33,14 @@ SCN_PAGE_BASE = SCRATCH_PAGE + 1
 SCN_PAGE_LAST = 95                # bank 47: the NEX stays in 768K mode
 SCN_COMPOSE = True     # stretchy objects drawn as one uniformly scaled sprite
 COMPS, COMP_PLACE = {}, {}
+LOD_CACHE = {}   # vehicle/hazard source drawings -> (page, address) of their bitmaps
 CAR_LEVELS = 31       # vehicle LOD levels (overlay car_q)
 PLOT_PX = 128         # widest masked sprite (wide plotters in the overlay)
 CAR_FROMNEAR = True   # vehicle sizes scaled from the nearest drawing...
 CAR_NEAR_MIN = 0.5    # ...down to this fraction of its height
 CODE_LEN = 0
 SCN_ORG = 0x2000                  # mapped at $2000-$3FFF while roadside objects are drawn
-DATA = 0x0D00
+DATA = 0x0E00
 BACKDROPS = 0x3000
 BOOT = 0x7636                     # dead stage-1 spare space (also used by the Makefile)
 ENTRY_128K = 0xE816
@@ -736,29 +737,49 @@ def build_overlay(code, mem, stage):
         return ovl, stats
     ptrs = [mem[sd.LOD_PTRS + 2 * i] | mem[sd.LOD_PTRS + 2 * i + 1] << 8 for i in range(sd.N_LOD_PTRS)]
     uniq = sorted(set(ptrs))
-    # vehicle tables (11 entries + the page of their new bitmaps) stay here;
-    # the bitmaps go to a scenery page, mapped by lodptr while a car is drawn
+    # vehicle and hazard (tumbleweed, barrier) tables (CAR_LEVELS entries +
+    # the page of their new bitmaps) stay here; the bitmaps go to a scenery
+    # page, mapped by lodptr while one is drawn. Identical vehicles in other
+    # stages share their bitmaps.
+    w16 = lambda a: mem[a] | mem[a + 1] << 8
+    haz_at = w16(0x5CF6)
+    haz_sites = [haz_at + 1 + 3 * i for i in range(2)]          # tumbleweed, barrier
+    haz = [w16(a) for a in haz_sites if 0x4000 <= w16(a) < 0xF000]
+    tables = uniq + sorted(set(haz) - set(uniq))
     tables_at = DATA + 16
     tstride = 7 * CAR_LEVELS + 1
-    blob_at = tables_at + tstride * len(uniq)
+    blob_at = tables_at + tstride * len(tables)
     blob = bytearray()
     newaddr = {}
-    for i, p in enumerate(uniq):
-        dry = bytearray()
-        expand_table(mem, p, SCN_ORG, dry)
-        pg = POOL.fit(len(dry))
-        base = Pool.take(pg, len(dry))
-        bits = bytearray()
-        t, sizes = expand_table(mem, p, base, bits)
-        pg[1][base - SCN_ORG:base - SCN_ORG + len(bits)] = bits
+    for i, p in enumerate(tables):
+        ents = sd.read_lod_table(mem, p)
+        key = tuple((e['w'], e['flags'], e['h'], str(sd.decode(mem, e))) for e in ents)
+        if key in LOD_CACHE:
+            # same drawings: the generated bitmaps come out the same, so point
+            # this stage's table (its own entries for the game's drawings) at
+            # the copy already placed
+            page, base = LOD_CACHE[key]
+            t, sizes = expand_table(mem, p, base, bytearray())
+            bits = b''
+        else:
+            dry = bytearray()
+            expand_table(mem, p, SCN_ORG, dry)
+            pg = POOL.fit(len(dry))
+            base = Pool.take(pg, len(dry))
+            bits = bytearray()
+            t, sizes = expand_table(mem, p, base, bits)
+            pg[1][base - SCN_ORG:base - SCN_ORG + len(bits)] = bits
+            page = pg[0]
+            LOD_CACHE[key] = (page, base)
         a = tables_at + tstride * i
         assert len(t) == 7 * CAR_LEVELS
         ovl[a:a + len(t)] = t
-        ovl[a + len(t)] = pg[0]
+        ovl[a + len(t)] = page
         newaddr[p] = a
         stats[f'${p:04X}'] = sizes
         stats.setdefault('car_bytes', 0)
         stats['car_bytes'] += len(bits)
+    haz_patches = [(a, newaddr[w16(a)]) for a in haz_sites if w16(a) in newaddr]
     # Scenery parts live in as many 8K scenery pages as needed, each mapped at
     # SCN_ORG while its part is drawn. The game's part pointers are redirected
     # to a directory here in the normal overlay: (page, real address) per part.
@@ -827,7 +848,7 @@ def build_overlay(code, mem, stage):
         else:
             comp_patches += [(site, d) for site in sites]
     nxt = regions[0][0]
-    patches = [(site, dir_of[part]) for part, sites in parts for site in sites] + comp_patches
+    patches = [(site, dir_of[part]) for part, sites in parts for site in sites] + comp_patches + haz_patches
     # the patch list is only read at stage load, with the normal page mapped:
     # it can go in the normal page's free $2000-$2FFF
     plist = SCN_ORG

@@ -72,7 +72,8 @@ DRAW_SCENE  EQU $8F5F
 FAST_COUNT  EQU $A23F
 PAIRS       EQU $EAB0           ; layout_objects' 20 (x, x) pairs, nearest slot last
 PAIRS_LEN   EQU 80
-HZ_LAST     EQU $6060           ; hz_smooth: 6 x (x word, direction), scratch page
+HZ_LAST     EQU $6060           ; hz_smooth, scratch page: 6 x (x drawn, direction, saved, game's x)
+HZ_REC      EQU 6
 SCRATCH_PG  EQU 28              ; spare 8K Next page (bank 14, kept out of the scenery pool) mapped at $6000 while copying
 SLOT3_PG    EQU 11              ; normal page in slot 3 ($6000-$7FFF): bank 5 upper half
 BUILD_HGT   EQU $CD3A
@@ -98,7 +99,7 @@ PLAY_SPEECH EQU $8136
 ANIMATE_HERO EQU $B318           ; relocated play_speech_128k
 LOD_PTRS    EQU $5D10           ; lods_perp_car + lods_vehicles (5 words)
 
-DATA        EQU $0D00           ; remap table (10 bytes) then expanded LOD tables
+DATA        EQU $0E00           ; remap table (10 bytes) then expanded LOD tables
 
             ORG $0100
 
@@ -1018,7 +1019,15 @@ wpf_tab:    REPT WPM_STEPS
 ; Replaces 'CALL build_height_table' in ml_loop: first lay the road and the
 ; objects out once more at fast_counter phase 0 and keep the object pairs in
 ; a scratch page, then restore what that pass changed and do the real one.
-bh_wrap:    LD A,(FAST_COUNT)
+bh_wrap:    LD A,($A265)        ; fork visible or in progress: the phase-0
+            LD B,A              ; copy is not used there (see ds_wrap), and
+            LD A,($A269)        ; the extra layout pass is what would push
+            OR B                ; those frames past their time
+            JR Z,bh_full
+            XOR A
+            LD (OP_VALID),A
+            JP BUILD_HGT
+bh_full:    LD A,(FAST_COUNT)
             LD (OP_SAVE),A
             LD HL,($E34B)
             LD (OP_SAVE+1),HL
@@ -1124,19 +1133,41 @@ lo_loop:    PUSH BC
             CALL hz_smooth      ; (its filter state is in the scratch page)
             LD A,SLOT3_PG
             CALL set_mmu3
-            JP ds_map
+            CALL ds_map
+            ; put the game's own x back: animate_hero_car, next, reads it
+            LD A,SCRATCH_PG
+            CALL set_mmu3
+            LD IX,$A188
+            LD IY,HZ_LAST
+            LD B,6
+hzr_loop:   LD A,(IY+$03)
+            OR A
+            JR Z,hzr_next
+            LD A,(IY+$04)
+            LD (IX+$02),A
+            LD A,(IY+$05)
+            LD (IX+$03),A
+hzr_next:   LD DE,20
+            ADD IX,DE
+            LD DE,HZ_REC
+            ADD IY,DE
+            DJNZ hzr_loop
+            LD A,SLOT3_PG
+            JP set_mmu3
 ; Hazards (cars, barriers, the perp) take their screen x from the road edges
 ; at the screen row of their depth, which jitter by a few pixels from frame to
 ; frame. For drawing only (collisions have been checked by now), take the
 ; road edges from the object pairs instead, just made smooth above: slot D's
 ; pair (index 20 - D, right then left word) towards the next one by the
 ; distance fraction, then the hazard's position across the road. Same result
-; as the game's within a pixel or two, without the jitter.
+; as the game's within a pixel or two, without the jitter. The game's own
+; x is put back after drawing (animate_hero_car reads it).
 hz_smooth:  PUSH IY
             LD IY,HZ_LAST
             LD IX,$A188
             LD B,6
 hzs_loop:   PUSH BC
+            LD (IY+$03),0       ; nothing to put back yet
             LD A,(IX+$00)
             OR A
             JR Z,hzs_off
@@ -1168,11 +1199,16 @@ hzs_loop:   PUSH BC
             ADD HL,HL
             ADD HL,DE
             CALL hzs_hyst
+            LD A,(IX+$02)       ; keep the game's x to put back after drawing
+            LD (IY+$04),A
+            LD A,(IX+$03)
+            LD (IY+$05),A
+            LD (IY+$03),1
             LD (IX+$02),L
             LD (IX+$03),H
 hzs_next:   LD DE,20
             ADD IX,DE
-            LD DE,3
+            LD DE,HZ_REC
             ADD IY,DE
             POP BC
             DJNZ hzs_loop

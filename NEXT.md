@@ -414,6 +414,22 @@ La partida coincide con la versión anterior, y el trabajo máximo por frame
 sigue en 0,946. Los coches ocupan ahora unos 14-17 KB por fase en las páginas
 de escenario: en total 65 de las 67 páginas.
 
+**Rodadoras y barreras.** Pasan al mismo sistema que los coches: sus tablas
+(punteros en la tabla de obstáculos de cada fase, `*$5CF6` + 1 y + 4) se
+amplían a 31 niveles y se redirigen con la lista de parches de la fase. Los
+bitmaps generados de un mismo dibujo se comparten entre fases: cada fase
+rehace su tabla, con sus propias entradas para los dibujos originales,
+apuntando a la copia ya colocada. Total: 60 de las 67 páginas.
+
+**Partida y tiempo en las bifurcaciones.** Con el bot, cerca de una
+bifurcación algunos frames llegaban a 1,00-1,016 de trabajo, también en la
+versión anterior. Al pasarse, el bloqueo de frames recupera, y una
+diferencia mínima de tiempo entre versiones cambiaba la partida. Con la
+bifurcación a la vista o en curso, `bh_wrap` ya no hace la pasada extra de
+fase 0 (allí no se usa: ver `ds_wrap`), y el máximo baja a 0,85. La x
+suavizada de los coches se restaura después de dibujar, porque
+`animate_hero_car` la lee.
+
 ## Riesgos pendientes de probar en una Next real o en un emulador
 
 Esto **no se ha probado en un emulador de Next**: compilar ZEsarUX en esta
