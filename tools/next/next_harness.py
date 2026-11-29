@@ -41,8 +41,49 @@ class NextTracer(H.Tracer):
         self.mmu3 = 11              # page in $6000-$7FFF (bank 5 upper half)
         self.page_store = {}
         self.rom_writes = 0
+        self.dma = {'a': 0, 'b': 0, 'len': 0, 'cyc': 4}
+        self.dma_need = []          # parameter bytes still expected by the zxnDMA
+        self.dma_t = 0              # T-states spent in DMA transfers
+
+    def dma_write(self, registers, v):
+        """The zxnDMA (port $6B), memory to memory with incrementing
+        addresses only: what the overlay uses. The CPU stops while it copies,
+        which costs (port A + port B cycle length) T-states per byte."""
+        d = self.dma
+        if self.dma_need:
+            key = self.dma_need.pop(0)
+            if key in ('a', 'b', 'len'):
+                d[key] = (d[key] & 0xFF00) | v
+            elif key in ('a_hi', 'b_hi', 'len_hi'):
+                k = key[:-3]
+                d[k] = (d[k] & 0xFF) | (v << 8)
+            elif key == 'timing':
+                d['cyc'] = {0: 4, 1: 3, 2: 2}.get(v & 3, 4)
+            return
+        if not v & 0x80:
+            if v & 3:                                   # WR0
+                self.dma_need = [k for bit, k in ((3, 'a'), (4, 'a_hi'), (5, 'len'), (6, 'len_hi')) if v >> bit & 1]
+            elif v & 4:                                 # WR1
+                self.dma_need = ['timing'] if v & 0x40 else []
+            else:                                       # WR2
+                self.dma_need = ['timing'] if v & 0x40 else []
+            return
+        if v & 3 == 1:                                  # WR4
+            self.dma_need = [k for bit, k in ((2, 'b'), (3, 'b_hi'), (4, 'int')) if v >> bit & 1]
+            return
+        if v == 0x87:                                   # enable: run the block
+            m = self.simulator.memory
+            a, b = d['a'], d['b']
+            for i in range(d['len']):
+                m[(b + i) & 0xFFFF] = m[(a + i) & 0xFFFF]
+            t = d['len'] * 2 * d['cyc']
+            registers[25] += t
+            self.dma_t += t
 
     def write_port(self, registers, port, value, offset=0):
+        if port & 0xFF == 0x6B:
+            self.dma_write(registers, value)
+            return
         if port == 0x243B:
             self.sel = value
             return

@@ -430,6 +430,43 @@ fase 0 (allí no se usa: ver `ds_wrap`), y el máximo baja a 0,85. La x
 suavizada de los coches se restaura después de dibujar, porque
 `animate_hero_car` la lee.
 
+**Bordes de la carretera sin diente de sierra.** El juego anima las curvas
+dentro de cada posición de la carretera con 8 pasos (los 3 bits altos de
+`fast_counter` eligen una fila de `persp_x_scale_right` y
+`persp_x_delta_left`), y el último no encaja con el primero de la posición
+siguiente. A 50 fps, un borde en una fila de pantalla avanzaba 3-5 px por
+frame y retrocedía 2-4 px en cada cambio de posición. `rd_wrap`, en vez de la
+llamada a `draw_road`, compara cada par de filas con lo dibujado en el frame
+anterior: un retroceso de hasta 4 px contra la dirección en que se movía
+desplaza la fila (bordes, líneas de carril y línea central, tablas
+`$E8`-`$EC`) a donde estaba. No se deshace: los coches y los objetos se
+colocan después sobre la carretera tal como se ve, y las tablas se rehacen
+en cada frame. En las bifurcaciones no se aplica. En 500 frames con curvas,
+los retrocesos de 2 px o más bajan de 926 a 174, y los de 4 px o más de 61
+a 24. Se desactiva con `--no-road-filter`.
+
+**Copia de la zona de juego con el DMA de la Next.** `send_playfield`
+copiaba 128 filas de 30 bytes con POP/PUSH (~0,1 frame). En el buffer
+(`$F000`) las filas de caracteres alternan entre sus dos mitades de 2 KB
+(índice de fila CCC B AAA), y en la pantalla van seguidas en cada tercio.
+`sp_dma` hace 128 transferencias zxnDMA de 32 bytes con ciclos de 2:
+- en la primera fila de cada fila de caracteres se envían las dos
+  direcciones completas;
+- en las 7 siguientes, solo el byte alto de cada dirección.
+
+Así baja a unos 0,05 frames. Las columnas 0 y 31 se copian también, pero
+sus atributos son negro sobre negro. Comprobado en el simulador: cada fila
+de la pantalla coincide con el buffer igual que con la copia original. El
+DMA lo emula `next_harness.py` (puerto `$6B`: WR0, WR1, WR2, WR4 y enable;
+la CPU se para 4 T por byte). Se desactiva con `--no-dma`.
+
+Con las dos cosas, el trabajo máximo por frame es de 0,84, 0,87, 0,96, 0,98
+y 0,89 en las fases 1 a 5. La partida ya no coincide frame a frame con la
+versión anterior, por dos motivos. La transición de entrada de cada fase ya
+no se pasa de tiempo, así que el bloqueo de frames no recupera en el mismo
+sitio. Y los coches toman la x de los bordes tal como se dibujan, con hasta
+2 px de diferencia.
+
 ## Riesgos pendientes de probar en una Next real o en un emulador
 
 Esto **no se ha probado en un emulador de Next**: compilar ZEsarUX en esta
@@ -444,6 +481,8 @@ raster emulados por mí. Hay que comprobar:
   MMU6/7;
 - el número de líneas del raster en el modo de vídeo usado. El algoritmo no
   depende de él, salvo en exigir una caída de más de 128 líneas;
+- que el zxnDMA copie la zona de juego como en el simulador: modo continuo,
+  ciclos de 2, reprogramando solo el byte alto entre filas;
 - el timbre de los efectos en el segundo AY y la frecuencia de muestreo de las voces a
   28 MHz (el retardo puede necesitar ajuste si hay ciclos de espera).
 

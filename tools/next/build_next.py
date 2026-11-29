@@ -34,13 +34,15 @@ SCN_PAGE_LAST = 95                # bank 47: the NEX stays in 768K mode
 SCN_COMPOSE = True     # stretchy objects drawn as one uniformly scaled sprite
 COMPS, COMP_PLACE = {}, {}
 LOD_CACHE = {}   # vehicle/hazard source drawings -> (page, address) of their bitmaps
+USE_DMA = True        # send_playfield's copy by zxnDMA
+ROAD_FILTER = True    # rd_wrap: drop small back-steps of the road edges when drawing
 CAR_LEVELS = 31       # vehicle LOD levels (overlay car_q)
 PLOT_PX = 128         # widest masked sprite (wide plotters in the overlay)
 CAR_FROMNEAR = True   # vehicle sizes scaled from the nearest drawing...
 CAR_NEAR_MIN = 0.5    # ...down to this fraction of its height
 CODE_LEN = 0
 SCN_ORG = 0x2000                  # mapped at $2000-$3FFF while roadside objects are drawn
-DATA = 0x0E00
+DATA = 0x1000
 BACKDROPS = 0x3000
 BOOT = 0x7636                     # dead stage-1 spare space (also used by the Makefile)
 ENTRY_128K = 0xE816
@@ -53,7 +55,7 @@ JT = {'get_line': 0x0100, 'pace': 0x0103, 'lodsel': 0x0106, 'lodptr': 0x0109,
       'str_q': 0x0133, 'part_off': 0x0136, 'obj_idx': 0x0139,
       'ds_map': 0x013C, 'part_sel': 0x013F, 'sgn_off': 0x0142,
       'wpm_width': 0x0145, 'wpm_core': 0x0148, 'wpm_inv': 0x014B, 'wpm_rep': 0x014E,
-      'wpf_width': 0x0151, 'wpf_start': 0x0154}
+      'wpf_width': 0x0151, 'wpf_start': 0x0154, 'rd_wrap': 0x0157, 'sp_dma': 0x015A}
 
 
 # ---------------------------------------------------------------- assembly
@@ -949,6 +951,10 @@ def apply_patches(banks, lock):
     assert peek(banks, 0x9469, 3) == call(0xB716) and peek(banks, 0x9476, 3) == bytes((0xC3, 0x16, 0xB7))
     poke(banks, 0x9469, call(JT['wpm_core']))
     poke(banks, 0x9476, jp('wpm_core'))
+    # send_playfield's pixel copy -> one zxnDMA block
+    assert peek(banks, 0xBC3E, 4) == bytes((0x21, 0x11, 0x48, 0xD9)), 'unexpected code at $BC3E'
+    if USE_DMA:
+        poke(banks, 0xBC3E, jp('sp_dma'))
     for a in (0x928D, 0x92F6):
         assert peek(banks, a, 3) == bytes((0x46, 0x23, 0x6E)), f'unexpected code at ${a:04X}'
         poke(banks, a, call(JT['sgn_off']))
@@ -996,6 +1002,9 @@ def apply_phase2(banks, calls, syms, smooth_objects=True):
             poke(banks, site, call(JT['bh_wrap']))
         elif name == 'draw_scene_objects' and smooth_objects:
             poke(banks, site, call(JT['ds_wrap']))
+        elif name == 'draw_road' and smooth_objects and ROAD_FILTER:
+            assert target == 0xC452
+            poke(banks, site, call(JT['rd_wrap']))
         elif name == 'scroll_horizon':
             assert target == 0xB848
             poke(banks, site, call(JT['shw']))
@@ -1053,6 +1062,8 @@ def main():
                          "nearest bigger original")
     ap.add_argument('--no-car-fromnear', action='store_true',
                     help='generate each vehicle size from the next bigger original drawing')
+    ap.add_argument('--no-dma', action='store_true', help='copy the playfield with the game\'s own code')
+    ap.add_argument('--no-road-filter', action='store_true', help='draw the road edges as the game lays them out')
     ap.add_argument('--no-compose', action='store_true',
                     help='keep stretchy roadside objects as stacks of parts')
     ap.add_argument('--no-smooth-objects', action='store_true',
@@ -1065,6 +1076,8 @@ def main():
     global SCN_SPRITES, SCN_COMPOSE
     SCN_SPRITES = args.scenery_sprites
     SCN_COMPOSE = not args.no_compose
+    global USE_DMA, ROAD_FILTER
+    USE_DMA, ROAD_FILTER = not args.no_dma, not args.no_road_filter
     global CAR_FROMNEAR
     CAR_FROMNEAR = not args.no_car_fromnear
     if args.lock is None:

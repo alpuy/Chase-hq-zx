@@ -78,6 +78,8 @@ SCRATCH_PG  EQU 28              ; spare 8K Next page (bank 14, kept out of the s
 SLOT3_PG    EQU 11              ; normal page in slot 3 ($6000-$7FFF): bank 5 upper half
 BUILD_HGT   EQU $CD3A
 LAYOUT_ROAD EQU $B9F4
+DRAW_ROAD   EQU $C452
+RD_ST       EQU $6200           ; (scratch page) rd_wrap: 52 x (sum, direction, shift)
 LAYOUT_OBJ  EQU $A579
 SCROLL_HOR  EQU $B848
 MOVE_HERO   EQU $B063
@@ -99,7 +101,7 @@ PLAY_SPEECH EQU $8136
 ANIMATE_HERO EQU $B318           ; relocated play_speech_128k
 LOD_PTRS    EQU $5D10           ; lods_perp_car + lods_vehicles (5 words)
 
-DATA        EQU $0E00           ; remap table (10 bytes) then expanded LOD tables
+DATA        EQU $1000           ; remap table (10 bytes) then expanded LOD tables
 
             ORG $0100
 
@@ -133,6 +135,8 @@ DATA        EQU $0E00           ; remap table (10 bytes) then expanded LOD table
             JP wpm_rep          ; $014E
             JP wpf_width        ; $0151
             JP wpf_start        ; $0154
+            JP rd_wrap          ; $0157
+            JP sp_dma           ; $015A
 
 ; Replaces 'CALL drive_sfx' at the top of ml_loop ($8444).
 ; The game keeps interrupts disabled while it plays (its blitters move SP
@@ -1014,6 +1018,208 @@ wpf_tab:    REPT WPM_STEPS
             ADD A,$10
             LD D,A
             JP wpf_l2
+
+; Replaces the pixel copy at the start of send_playfield ($BC3E) with the
+; zxnDMA. The back buffer's row index is CCC B AAA (char rows alternate
+; between its two 2K halves) while the screen's middle thirds hold char rows
+; in order, so the copy is 128 runs of 32 bytes (pixel row AAA of char row
+; c): set port A/B, load, enable, 2-cycle reads and writes. The game copied
+; 30 bytes a row with POP/PUSH (~0.1 frame); columns 0 and 31 come along now
+; but their attributes are black on black. Then on to the attribute part,
+; which restores SP from $BDBE as before.
+sp_dma:     LD ($BDBE),SP
+            LD HL,dma_prog
+            LD B,dma_end-dma_prog
+            LD C,$6B
+            OTIR
+            LD IX,dma_rows
+            LD B,16
+spd_c:      PUSH BC
+            LD E,(IX+$00)
+            LD D,(IX+$01)       ; back buffer, pixel row 0 of char row c
+            LD L,(IX+$02)
+            LD H,(IX+$03)       ; screen
+            LD A,$1D            ; WR0: port A address (low and high) follows
+            OUT (C),A
+            OUT (C),E
+            OUT (C),D
+            LD A,$AD            ; WR4: continuous, port B address follows
+            OUT (C),A
+            OUT (C),L
+            OUT (C),H
+            LD E,$15            ; WR0 with port A high byte only
+            LD L,$A9            ; WR4 with port B high byte only
+            LD B,8
+            JR spd_go
+spd_r:      INC D               ; next pixel row: +256 in both
+            INC H
+            OUT (C),E
+            OUT (C),D
+            OUT (C),L
+            OUT (C),H
+spd_go:     LD A,$CF            ; load
+            OUT (C),A
+            LD A,$87            ; enable: 32 bytes
+            OUT (C),A
+            DJNZ spd_r
+            LD DE,4
+            ADD IX,DE
+            POP BC
+            DJNZ spd_c
+            JP $BD5A
+dma_prog:   DEFB $83            ; disable
+            DEFB $7D            ; WR0: A -> B, port A address, block length
+            DEFW $F000
+            DEFW 32
+            DEFB $54,$02        ; WR1: port A memory, incrementing, 2-cycle
+            DEFB $50,$02        ; WR2: port B memory, incrementing, 2-cycle
+            DEFB $AD            ; WR4: continuous, port B address
+            DEFW $4800
+            DEFB $82            ; WR5: stop at the end of the block
+dma_end:
+dma_rows:   ; (back buffer, screen) of pixel row 0 of each char row
+            DEFW $F000,$4800
+            DEFW $F800,$4820
+            DEFW $F020,$4840
+            DEFW $F820,$4860
+            DEFW $F040,$4880
+            DEFW $F840,$48A0
+            DEFW $F060,$48C0
+            DEFW $F860,$48E0
+            DEFW $F080,$5000
+            DEFW $F880,$5020
+            DEFW $F0A0,$5040
+            DEFW $F8A0,$5060
+            DEFW $F0C0,$5080
+            DEFW $F8C0,$50A0
+            DEFW $F0E0,$50C0
+            DEFW $F8E0,$50E0
+
+; Replaces 'CALL draw_road' in ml_loop. The game animates the road's curves
+; within a slot in 8 steps from tables that do not quite meet the next slot,
+; so at 50 fps the edges at a given screen row creep on and then step back by
+; 1-4 px each slot. For drawing only: per pair of rows, a small step back
+; against the way that row was moving shifts the row (outer edges, lane
+; lines, centre line) back to where it was. The rows stay so for the rest of
+; the frame: the cars (advance_hazards) and objects (layout_objects) placed
+; on the road afterwards then sit on the road as drawn; the tables are laid
+; out afresh every frame. Not at forks (two roads).
+rd_wrap:    LD A,($A265)
+            LD B,A
+            LD A,($A269)
+            OR B
+            JP NZ,DRAW_ROAD
+            LD A,SCRATCH_PG
+            CALL set_mmu3
+            LD IY,RD_ST
+            LD L,$30
+rd_row:     LD (IY+$03),0
+            LD H,$E8
+            LD E,(HL)
+            INC L
+            LD D,(HL)           ; DE = left edge
+            LD H,$EC
+            LD B,(HL)
+            DEC L
+            LD C,(HL)           ; BC = right edge
+            LD A,D
+            ADD A,2
+            AND $FC
+            JP NZ,rd_bad        ; not a road row
+            LD A,B
+            ADD A,2
+            AND $FC
+            JP NZ,rd_bad
+            PUSH HL
+            LD H,B
+            LD L,C
+            ADD HL,DE           ; twice the row's centre
+            LD B,H
+            LD C,L
+            LD E,(IY+$00)
+            LD D,(IY+$01)
+            OR A
+            SBC HL,DE           ; step since last drawn
+            LD A,(IY+$02)
+            OR A
+            JP Z,rd_acc
+            JP M,rd_dneg
+            LD A,H              ; moving right: hold a step of -1..-4 px
+            INC A
+            JP NZ,rd_acc
+            LD A,L
+            CP $F8
+            JP C,rd_acc
+            JP rd_hold
+rd_dneg:    LD A,H              ; moving left: hold a step of 1..4 px
+            OR A
+            JP NZ,rd_acc
+            LD A,L
+            OR A
+            JP Z,rd_acc
+            CP 9
+            JP NC,rd_acc
+rd_hold:    XOR A
+            SUB L
+            SRA A               ; shift = -step/2
+            POP HL
+            JP Z,rd_next
+            LD (IY+$03),A
+            CALL rd_shift
+            JP rd_next
+rd_acc:     LD A,H
+            OR L
+            JP Z,rd_acc2
+            LD A,1
+            BIT 7,H
+            JP Z,rd_setd
+            LD A,$FF
+rd_setd:    LD (IY+$02),A
+rd_acc2:    LD (IY+$00),C
+            LD (IY+$01),B
+            POP HL
+            JP rd_next
+rd_bad:     LD (IY+$02),0
+rd_next:    LD DE,4
+            ADD IY,DE
+            LD A,L
+            ADD A,4
+            LD L,A
+            JP NC,rd_row
+            LD A,SLOT3_PG
+            CALL set_mmu3
+            JP DRAW_ROAD
+
+; Add A (signed) to rows L and L+2 of the five boundary tables ($E8xx-$ECxx).
+; Preserves L.
+rd_shift:   LD C,A
+            LD B,0
+            RLA
+            JR NC,rs_pos
+            DEC B
+rs_pos:     LD H,$E8
+            REPT 5
+            LD A,(HL)
+            ADD A,C
+            LD (HL),A
+            INC L
+            LD A,(HL)
+            ADC A,B
+            LD (HL),A
+            INC L
+            LD A,(HL)
+            ADD A,C
+            LD (HL),A
+            INC L
+            LD A,(HL)
+            ADC A,B
+            LD (HL),A
+            DEC L
+            DEC L
+            DEC L
+            INC H
+            ENDM
+            RET
 
 ; ---------------------------------------------------------------- objects
 ; Replaces 'CALL build_height_table' in ml_loop: first lay the road and the
