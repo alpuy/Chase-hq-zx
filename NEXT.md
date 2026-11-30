@@ -474,15 +474,22 @@ versión anterior, por dos motivos. La transición de entrada de cada fase ya
 no se pasa de tiempo, así que el bloqueo de frames no recupera en el mismo
 sitio. Y un frame que repone el fondo cuesta menos que uno que lo dibuja.
 
-**Reloj de la misión en segundos reales (por defecto).** El reloj del juego
-no mide tiempo: baja una unidad cada 15 ciclos de lógica (`time_sixteenths`
-se recarga con `$0F` en `$9BFC` y, al avistar al delincuente, en `$B4DB`). En
-el Spectrum 128K eso daba ~0,7 segundos de reloj por segundo real (medido en
-el simulador), y en la versión Next, con 10 ciclos por segundo fijos, 0,67.
-Ahora se recarga con 10: un segundo de reloj por segundo real (medido: 1,0
-en el simulador; 10 en 9,8 s emulados en ZEsarUX). Cada fase da por tanto un
-tercio menos de tiempo real que en el original. `--game-seconds` deja el
-reloj como en el Spectrum.
+**Juego más rápido con el reloj en segundos reales (por defecto, `--k 3`).**
+El reloj del juego no mide tiempo: baja una unidad cada 15 ciclos de lógica
+(`time_sixteenths` se recarga con `$0F` en `$9BFC` y, al avistar al
+delincuente, en `$B4DB`). En el Spectrum 128K salían ~0,7 segundos de reloj
+por segundo real (medido en el simulador), y con 10 ciclos por segundo fijos
+(`--k 5`), 0,67: los 60 segundos de una fase duraban ~90 reales y todo iba
+más despacio que en la recreativa. Ahora:
+- un ciclo de lógica cada 3 frames, 16,7 por segundo. El coche, el tráfico,
+  el delincuente y la carretera van 1,67 veces más rápido que con `--k 5`;
+- el reloj se recarga con round(50/K) = 17 ciclos: 60 segundos de reloj son
+  ~61 reales (medido: 1,0 en el simulador; 10 en 9,8 s emulados en ZEsarUX).
+
+El trabajo máximo por frame es parecido al de `--k 5`: algún frame de las
+fases 3 y 4 llega a ~1,0-1,02. `--k 5` vuelve a la velocidad de antes (el
+reloj, a 10 ciclos por segundo), y `--game-seconds` deja el reloj del Spectrum
+(15 ciclos).
 
 ## Prueba en un emulador de Next (ZEsarUX)
 

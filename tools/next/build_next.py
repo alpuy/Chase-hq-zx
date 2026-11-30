@@ -34,7 +34,8 @@ SCN_PAGE_LAST = 95                # bank 47: the NEX stays in 768K mode
 SCN_COMPOSE = True     # stretchy objects drawn as one uniformly scaled sprite
 COMPS, COMP_PLACE = {}, {}
 LOD_CACHE = {}   # vehicle/hazard source drawings -> (page, address) of their bitmaps
-REAL_SECONDS = True   # mission clock in real seconds (game ticks per second: 10)
+REAL_SECONDS = True   # mission clock in real seconds (at 50/K game ticks per second)
+CLOCK_K = 5
 USE_DMA = True        # send_playfield's copy by zxnDMA
 ROAD_FILTER = True    # rd_wrap: drop small back-steps of the road edges when drawing
 CAR_LEVELS = 31       # vehicle LOD levels (overlay car_q)
@@ -980,12 +981,13 @@ def apply_patches(banks, lock):
     poke(banks, R7, bytes(r7))
     for site, at in entries.items():
         poke(banks, site, bytes((0xC3, at & 0xFF, at >> 8, 0, 0)))  # JP r7 copy; NOP; NOP
-    # the mission clock: a second every 10 game ticks (one real second at
-    # 10 ticks/s) instead of every 15, as the Spectrum version counted
+    # the mission clock: a second every round(50/K) game ticks, one real
+    # second at 50/K ticks/s, instead of every 15 as the Spectrum counted
     if REAL_SECONDS:
+        reload = round(50 / CLOCK_K)
         for a in (0x9BFD, 0xB4DC):      # LD (HL),$0F / LD HL,$600F
             assert peek(banks, a, 1) == bytes((0x0F,)), f'unexpected code at ${a:04X}'
-            poke(banks, a, bytes((0x0A,)))
+            poke(banks, a, bytes((reload,)))
     # send_playfield's pixel copy -> one zxnDMA block
     assert peek(banks, 0xBC3E, 4) == bytes((0x21, 0x11, 0x48, 0xD9)), 'unexpected code at $BC3E'
     if USE_DMA:
@@ -1109,8 +1111,9 @@ def main():
                     help='phase 2 without the phase-0 interpolation of roadside objects')
     ap.add_argument('--persp-fix', default=None,
                     help='tuned perspective tables from fix_perspective.py (352 bytes)')
-    ap.add_argument('--k', type=int, default=1,
-                    help='phase 2: split each original tick into K frames (5 = 50 fps at original speed)')
+    ap.add_argument('--k', type=int, default=3,
+                    help='phase 2: one game tick every K frames (5 = the original 10 ticks/s; '
+                         '3 = 16.7 ticks/s, the game 1.67x faster with a real-seconds clock)')
     args = ap.parse_args()
     global SCN_SPRITES, SCN_COMPOSE
     SCN_SPRITES = args.scenery_sprites
@@ -1118,6 +1121,8 @@ def main():
     global USE_DMA, ROAD_FILTER, REAL_SECONDS
     USE_DMA, ROAD_FILTER = not args.no_dma, not args.no_road_filter
     REAL_SECONDS = not args.game_seconds
+    global CLOCK_K
+    CLOCK_K = args.k
     global CAR_FROMNEAR
     CAR_FROMNEAR = not args.no_car_fromnear
     if args.lock is None:
