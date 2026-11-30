@@ -1824,11 +1824,24 @@ dk_skip:    DJNZ dk_loop
             RET
 
 ; Replaces 'LD DE,(speed)' at $BE08 in read_map: the road advances by
-; speed/K per frame, with the remainder carried, so distance per second is
-; unchanged. Preserves HL (fast_counter pointer).
+; speed/K per frame (times HERO_X4/4), with the remainder carried. Preserves HL (fast_counter pointer).
 rm_speed:   PUSH HL
             PUSH BC
             LD HL,(SPEED)
+            IF HERO_X4 - 4
+            ; the hero's car covers HERO_X4/4 times the road its speed says
+            ; (only the road advance: speedometer and game logic unchanged)
+            LD B,H
+            LD C,L
+            LD HL,0
+            REPT HERO_X4
+            ADD HL,BC
+            ENDM
+            SRL H
+            RR L
+            SRL H
+            RR L
+            ENDIF
             LD A,(SPDREM)
             CALL div_k
             LD (SPDREM),A

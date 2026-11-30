@@ -491,6 +491,14 @@ fases 3 y 4 llega a ~1,0-1,02. `--k 5` vuelve a la velocidad de antes (el
 reloj, a 10 ciclos por segundo), y `--game-seconds` deja el reloj del Spectrum
 (15 ciclos).
 
+**Tu coche más rápido (por defecto x1,25, `--hero-speed`).** `rm_speed`
+convierte la velocidad del coche en avance por la carretera. Ahora la
+multiplica por `HERO_X4`/4 antes de dividirla entre K (5/4 = 1,25; de 1 a 2
+en cuartos). Solo cambia cuánto avanzas: el velocímetro, las marchas y la
+lógica del juego siguen igual. El tráfico y el delincuente se mueven
+respecto a la carretera con su propia velocidad, así que los alcanzas y
+adelantas antes. Medido: 1,246 veces más carretera por unidad de velocidad.
+
 ## Prueba en un emulador de Next (ZEsarUX)
 
 En una Next real el `.nex` no funcionaba. Lo reproduje en ZEsarUX (compilado

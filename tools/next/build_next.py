@@ -36,6 +36,7 @@ COMPS, COMP_PLACE = {}, {}
 LOD_CACHE = {}   # vehicle/hazard source drawings -> (page, address) of their bitmaps
 REAL_SECONDS = True   # mission clock in real seconds (at 50/K game ticks per second)
 CLOCK_K = 5
+HERO_X4 = 5            # hero's road advance x HERO_X4/4 (5 = 1.25x)
 USE_DMA = True        # send_playfield's copy by zxnDMA
 ROAD_FILTER = True    # rd_wrap: drop small back-steps of the road edges when drawing
 CAR_LEVELS = 31       # vehicle LOD levels (overlay car_q)
@@ -112,7 +113,7 @@ def assemble_overlay(k, calls):
         a = os.path.join(d, 'o.asm')
         b = os.path.join(d, 'o.bin')
         y = os.path.join(d, 'o.sym')
-        open(a, 'w').write(f'OVL_PAGE_BASE EQU {OVL_PAGE_BASE}\nSCN_PAGE_BASE EQU {SCN_PAGE_BASE}\nK EQU {k}\n' + src)
+        open(a, 'w').write(f'OVL_PAGE_BASE EQU {OVL_PAGE_BASE}\nSCN_PAGE_BASE EQU {SCN_PAGE_BASE}\nK EQU {k}\nHERO_X4 EQU {HERO_X4}\n' + src)
         r = subprocess.run(['pasmo', '--bin', a, b, y], capture_output=True, text=True)
         if r.returncode:
             raise SystemExit('pasmo failed:\n' + r.stdout + r.stderr)
@@ -1101,6 +1102,8 @@ def main():
                          "nearest bigger original")
     ap.add_argument('--no-car-fromnear', action='store_true',
                     help='generate each vehicle size from the next bigger original drawing')
+    ap.add_argument('--hero-speed', type=float, default=1.25,
+                    help='how much faster the hero car covers the road (in quarters: 1, 1.25, 1.5, ... 2)')
     ap.add_argument('--game-seconds', action='store_true',
                     help='keep the Spectrum clock: a second every 15 game ticks (~1.5 real seconds)')
     ap.add_argument('--no-dma', action='store_true', help='copy the playfield with the game\'s own code')
@@ -1121,8 +1124,9 @@ def main():
     global USE_DMA, ROAD_FILTER, REAL_SECONDS
     USE_DMA, ROAD_FILTER = not args.no_dma, not args.no_road_filter
     REAL_SECONDS = not args.game_seconds
-    global CLOCK_K
+    global CLOCK_K, HERO_X4
     CLOCK_K = args.k
+    HERO_X4 = max(4, min(8, round(args.hero_speed * 4)))
     global CAR_FROMNEAR
     CAR_FROMNEAR = not args.no_car_fromnear
     if args.lock is None:
