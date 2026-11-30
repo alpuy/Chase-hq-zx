@@ -474,6 +474,16 @@ versión anterior, por dos motivos. La transición de entrada de cada fase ya
 no se pasa de tiempo, así que el bloqueo de frames no recupera en el mismo
 sitio. Y un frame que repone el fondo cuesta menos que uno que lo dibuja.
 
+**Reloj de la misión en segundos reales (por defecto).** El reloj del juego
+no mide tiempo: baja una unidad cada 15 ciclos de lógica (`time_sixteenths`
+se recarga con `$0F` en `$9BFC` y, al avistar al delincuente, en `$B4DB`). En
+el Spectrum 128K eso daba ~0,7 segundos de reloj por segundo real (medido en
+el simulador), y en la versión Next, con 10 ciclos por segundo fijos, 0,67.
+Ahora se recarga con 10: un segundo de reloj por segundo real (medido: 1,0
+en el simulador; 10 en 9,8 s emulados en ZEsarUX). Cada fase da por tanto un
+tercio menos de tiempo real que en el original. `--game-seconds` deja el
+reloj como en el Spectrum.
+
 ## Prueba en un emulador de Next (ZEsarUX)
 
 En una Next real el `.nex` no funcionaba. Lo reproduje en ZEsarUX (compilado

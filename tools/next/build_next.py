@@ -34,6 +34,7 @@ SCN_PAGE_LAST = 95                # bank 47: the NEX stays in 768K mode
 SCN_COMPOSE = True     # stretchy objects drawn as one uniformly scaled sprite
 COMPS, COMP_PLACE = {}, {}
 LOD_CACHE = {}   # vehicle/hazard source drawings -> (page, address) of their bitmaps
+REAL_SECONDS = True   # mission clock in real seconds (game ticks per second: 10)
 USE_DMA = True        # send_playfield's copy by zxnDMA
 ROAD_FILTER = True    # rd_wrap: drop small back-steps of the road edges when drawing
 CAR_LEVELS = 31       # vehicle LOD levels (overlay car_q)
@@ -979,6 +980,12 @@ def apply_patches(banks, lock):
     poke(banks, R7, bytes(r7))
     for site, at in entries.items():
         poke(banks, site, bytes((0xC3, at & 0xFF, at >> 8, 0, 0)))  # JP r7 copy; NOP; NOP
+    # the mission clock: a second every 10 game ticks (one real second at
+    # 10 ticks/s) instead of every 15, as the Spectrum version counted
+    if REAL_SECONDS:
+        for a in (0x9BFD, 0xB4DC):      # LD (HL),$0F / LD HL,$600F
+            assert peek(banks, a, 1) == bytes((0x0F,)), f'unexpected code at ${a:04X}'
+            poke(banks, a, bytes((0x0A,)))
     # send_playfield's pixel copy -> one zxnDMA block
     assert peek(banks, 0xBC3E, 4) == bytes((0x21, 0x11, 0x48, 0xD9)), 'unexpected code at $BC3E'
     if USE_DMA:
@@ -1092,6 +1099,8 @@ def main():
                          "nearest bigger original")
     ap.add_argument('--no-car-fromnear', action='store_true',
                     help='generate each vehicle size from the next bigger original drawing')
+    ap.add_argument('--game-seconds', action='store_true',
+                    help='keep the Spectrum clock: a second every 15 game ticks (~1.5 real seconds)')
     ap.add_argument('--no-dma', action='store_true', help='copy the playfield with the game\'s own code')
     ap.add_argument('--no-road-filter', action='store_true', help='draw the road edges as the game lays them out')
     ap.add_argument('--no-compose', action='store_true',
@@ -1106,8 +1115,9 @@ def main():
     global SCN_SPRITES, SCN_COMPOSE
     SCN_SPRITES = args.scenery_sprites
     SCN_COMPOSE = not args.no_compose
-    global USE_DMA, ROAD_FILTER
+    global USE_DMA, ROAD_FILTER, REAL_SECONDS
     USE_DMA, ROAD_FILTER = not args.no_dma, not args.no_road_filter
+    REAL_SECONDS = not args.game_seconds
     global CAR_FROMNEAR
     CAR_FROMNEAR = not args.no_car_fromnear
     if args.lock is None:
