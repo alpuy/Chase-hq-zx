@@ -474,6 +474,50 @@ versión anterior, por dos motivos. La transición de entrada de cada fase ya
 no se pasa de tiempo, así que el bloqueo de frames no recupera en el mismo
 sitio. Y un frame que repone el fondo cuesta menos que uno que lo dibuja.
 
+## Prueba en un emulador de Next (ZEsarUX)
+
+En una Next real el `.nex` no funcionaba. Lo reproduje en ZEsarUX (compilado
+desde su código fuente, máquina TBBlue, sin vídeo y controlado por su
+protocolo remoto ZRCP: cargar, teclas, capturas, lectura de memoria y
+registros). Había dos problemas que el simulador no emulaba:
+
+1. **Escribir en el puerto `$7FFD` vuelve a poner la ROM en MMU0/1**, y ahí
+   vive el código del overlay. El juego lo escribe al cargar cada fase, en
+   las voces y en `reset_paging_128k`. Al volver a una llamada del overlay
+   ejecutaba la ROM y se colgaba. En cada uno de los tres sitios, `LD BC,$7FFD
+   / OUT (C),A` pasa a ser un `JP` a su propia copia de una rutina en RAM
+   fija (`$7F00`, que el juego nunca escribe: comprobado en título, menú y
+   carrera).
+   - La rutina hace el mismo `OUT`, vuelve a poner en MMU0/1 las páginas de
+     la fase (`MMU0_PG`/`MMU1_PG`, que fijan el arranque y `ldtramp`) y
+     salta de vuelta.
+   - No usa la pila: la del juego suele estar en `$C000`-`$FFFF`, cuyo
+     banco cambia ahí, o justo encima de sus variables.
+   - Deja A, BC y los flags como el original.
+
+   Una primera versión que cambiaba el banco con MMU6/7 desde el overlay
+   fallaba justo por la pila.
+2. **El zxnDMA de ZEsarUX deja en los registros de dirección la dirección
+   final** tras cada bloque. La copia de la zona de juego enviaba solo el byte
+   alto entre filas, y la imagen salía desordenada. Ahora envía las dos
+   direcciones completas en cada fila (~0,005 frames más).
+
+ZEsarUX limita a 14 MHz los cambios de velocidad hechos desde `$0000`-`$3FFF`
+(cree que es la ROM; opción `--denyturbotbbluerom`, activa por defecto). El
+overlay vive ahí, así que hay que lanzarlo con `--allowturbotbbluerom`. En una
+Next real no existe ese límite.
+
+Con eso, en ZEsarUX:
+- arrancan el título, el menú y la carrera;
+- se cargan las 5 fases (modo de prueba del juego, tecla 2);
+- la velocidad es la correcta: ~0,7 segundos de reloj de juego por segundo
+  real, como en el simulador, con 28 MHz en tiempo real;
+- los gráficos (objetos escalados, coches, copia por DMA, filtro de bordes)
+  se ven igual que en el simulador.
+
+Los edificios lejanos de la fase 3, que salen como bloques negros, se ven
+igual en el simulador: es su aspecto a esa distancia.
+
 ## Riesgos pendientes de probar en una Next real o en un emulador
 
 Esto **no se ha probado en un emulador de Next**: compilar ZEsarUX en esta
@@ -483,9 +527,8 @@ raster emulados por mí. Hay que comprobar:
 
 - que el cargador `.nex` arranca en $7636 con la página 0 en $C000 (cabecera
   V1.2, core ≥ 2.0);
-- que escribir en $7FFD (lo hacen la carga de fase, las voces y el título) no
-  devuelve la ROM a MMU0/1. Según la documentación de la Next solo cambia
-  MMU6/7;
+- (resuelto) escribir en `$7FFD` sí devuelve la ROM a MMU0/1: ver la prueba
+  en ZEsarUX;
 - el número de líneas del raster en el modo de vídeo usado. El algoritmo no
   depende de él, salvo en exigir una caída de más de 128 líneas;
 - que el zxnDMA copie la zona de juego como en el simulador: modo continuo,

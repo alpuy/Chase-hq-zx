@@ -121,6 +121,15 @@ class NextTracer(H.Tracer):
                 new = self.pages.get(value, bytes(0x2000))
             bank5[0x2000:0x4000] = new
             self.mmu3 = value
+        elif reg == 0x56:
+            # MMU6 (MMU7 follows as its pair): RAM bank at $C000, as the
+            # 128K paging does it (the overlay uses these, not port $7FFD,
+            # which on a Next would also put the ROM back in MMU0/1)
+            v = (self.out7ffd & ~7) | ((value >> 1) & 7)
+            H.Tracer.write_port(self, registers, 0x7FFD, v, 0)
+        elif reg == 0x69:
+            v = (self.out7ffd & ~8) | (8 if value & 0x40 else 0)
+            H.Tracer.write_port(self, registers, 0x7FFD, v, 0)
         elif reg in (0x50, 0x51):
             slot = reg - 0x50
             self.mmu[slot] = value

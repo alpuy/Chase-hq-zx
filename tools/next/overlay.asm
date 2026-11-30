@@ -84,6 +84,7 @@ RD_PAGE     EQU 95              ; 8K page (bank 47) holding the last clean backg
 RD_SEQ      EQU $7FF1           ; rd_wrap: frame count, count of the kept copy, copy valid
 RD_SAVSEQ   EQU $7FF2
 RD_SAVED    EQU $7FF3
+MMU0_PG     EQU $7F8C           ; this stage's overlay page for $0000-$1FFF (see build_next R7)
 LAYOUT_OBJ  EQU $A579
 SCROLL_HOR  EQU $B848
 MOVE_HERO   EQU $B063
@@ -105,7 +106,7 @@ PLAY_SPEECH EQU $8136
 ANIMATE_HERO EQU $B318           ; relocated play_speech_128k
 LOD_PTRS    EQU $5D10           ; lods_perp_car + lods_vehicles (5 words)
 
-DATA        EQU $1000           ; remap table (10 bytes) then expanded LOD tables
+DATA        EQU $1100           ; remap table (10 bytes) then expanded LOD tables
 
             ORG $0100
 
@@ -348,6 +349,7 @@ ldtramp:    XOR A
             OUT (C),D
             INC B
             OUT (C),A           ; MMU0 = stage page
+            LD (MMU0_PG),A
             DEC B
             INC D
             OUT (C),D
@@ -1043,28 +1045,21 @@ spd_c:      PUSH BC
             LD D,(IX+$01)       ; back buffer, pixel row 0 of char row c
             LD L,(IX+$02)
             LD H,(IX+$03)       ; screen
-            LD A,$1D            ; WR0: port A address (low and high) follows
-            OUT (C),A
-            OUT (C),E
-            OUT (C),D
-            LD A,$AD            ; WR4: continuous, port B address follows
-            OUT (C),A
-            OUT (C),L
-            OUT (C),H
-            LD E,$15            ; WR0 with port A high byte only
-            LD L,$A9            ; WR4 with port B high byte only
             LD B,8
-            JR spd_go
-spd_r:      INC D               ; next pixel row: +256 in both
-            INC H
-            OUT (C),E
+spd_r:      LD A,$1D            ; WR0: port A address (both bytes: some
+            OUT (C),A           ; zxnDMAs leave the end address there after
+            OUT (C),E           ; a block, so a high byte alone would not do)
             OUT (C),D
+            LD A,$AD            ; WR4: continuous, port B address
+            OUT (C),A
             OUT (C),L
             OUT (C),H
-spd_go:     LD A,$CF            ; load
+            LD A,$CF            ; load
             OUT (C),A
             LD A,$87            ; enable: 32 bytes
             OUT (C),A
+            INC D               ; next pixel row: +256 in both
+            INC H
             DJNZ spd_r
             LD DE,4
             ADD IX,DE

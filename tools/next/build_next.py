@@ -42,7 +42,8 @@ CAR_FROMNEAR = True   # vehicle sizes scaled from the nearest drawing...
 CAR_NEAR_MIN = 0.5    # ...down to this fraction of its height
 CODE_LEN = 0
 SCN_ORG = 0x2000                  # mapped at $2000-$3FFF while roadside objects are drawn
-DATA = 0x1000
+DATA = 0x1100
+R7, R7_A, MMU0_PG, MMU1_PG = 0x7F00, 0x7F8B, 0x7F8C, 0x7FE8   # paging fix-ups in fixed RAM
 BACKDROPS = 0x3000
 BOOT = 0x7636                     # dead stage-1 spare space (also used by the Makefile)
 ENTRY_128K = 0xE816
@@ -951,6 +952,33 @@ def apply_patches(banks, lock):
     assert peek(banks, 0x9469, 3) == call(0xB716) and peek(banks, 0x9476, 3) == bytes((0xC3, 0x16, 0xB7))
     poke(banks, 0x9469, call(JT['wpm_core']))
     poke(banks, 0x9476, jp('wpm_core'))
+    # 128K paging: on a Next a write to port $7FFD also puts the ROM back in
+    # MMU0/1, where the overlay lives. Each of the game's three paging sites
+    # (load_stage, speech, reset_paging_128k; LD BC,$7FFD / OUT (C),A) jumps
+    # to its own copy of a routine in fixed RAM (R7, $7F00: never written by
+    # the game) that does the same OUT, puts the stage's overlay pages back in
+    # MMU0/1 and jumps back (or returns, for reset_paging). No stack (the
+    # game's stack is often in $C000-$FFFF, whose bank this changes) and flags
+    # untouched; A and BC as the original left them.
+    r7 = bytearray()
+    entries = {}
+    for site, back in ((0xF235, 0x802E), (0xF348, 0x8141), (0xF415, None)):
+        assert peek(banks, site, 5) == bytes((0x01, 0xFD, 0x7F, 0xED, 0x79)), f'unexpected code at ${site:04X}'
+        entries[site] = R7 + len(r7)
+        r7 += bytes((0x01, 0xFD, 0x7F, 0xED, 0x79))             # LD BC,$7FFD; OUT (C),A
+        r7 += bytes((0x32, R7_A & 0xFF, R7_A >> 8))             # LD (R7_A),A
+        r7 += bytes((0x01, 0x3B, 0x24))                         # LD BC,$243B
+        r7 += bytes((0x3E, 0x50, 0xED, 0x79, 0x06, 0x25))       # LD A,$50; OUT (C),A; LD B,$25
+        r7 += bytes((0x3A, MMU0_PG & 0xFF, MMU0_PG >> 8, 0xED, 0x79))   # LD A,(MMU0_PG); OUT (C),A
+        r7 += bytes((0x06, 0x24, 0x3E, 0x51, 0xED, 0x79, 0x06, 0x25))   # LD B,$24; LD A,$51; OUT; LD B,$25
+        r7 += bytes((0x3A, MMU1_PG & 0xFF, MMU1_PG >> 8, 0xED, 0x79))   # LD A,(MMU1_PG); OUT (C),A
+        r7 += bytes((0x3A, R7_A & 0xFF, R7_A >> 8))             # LD A,(R7_A)
+        r7 += bytes((0x01, 0xFD, 0x7F))                         # LD BC,$7FFD
+        r7 += bytes((0xC3, back & 0xFF, back >> 8)) if back else bytes((0xC9,))   # JP back / RET
+    assert R7 + len(r7) <= R7_A, 'R7 routines too long'
+    poke(banks, R7, bytes(r7))
+    for site, at in entries.items():
+        poke(banks, site, bytes((0xC3, at & 0xFF, at >> 8, 0, 0)))  # JP r7 copy; NOP; NOP
     # send_playfield's pixel copy -> one zxnDMA block
     assert peek(banks, 0xBC3E, 4) == bytes((0x21, 0x11, 0x48, 0xD9)), 'unexpected code at $BC3E'
     if USE_DMA:
@@ -970,6 +998,8 @@ def apply_patches(banks, lock):
     b += bytes((0x3E, 0x08, 0xED, 0x79, 0x04, 0xED, 0x78,      # NextReg 8 |= 2 (TurboSound)
                 0xF6, 0x02, 0xED, 0x79, 0x05))
     b += bytes((0x21, 0, 0, 0x22, LINE0 & 0xFF, LINE0 >> 8))  # LD HL,0; LD (LINE0),HL
+    for addr, val in ((MMU0_PG, OVL_PAGE_BASE), (MMU1_PG, OVL_PAGE_BASE + 1)):   # for the R7 fix-ups
+        b += bytes((0x3E, val, 0x32, addr & 0xFF, addr >> 8))
     b += bytes((0x3E, lock, 0x32, LOCKN & 0xFF, LOCKN >> 8))   # LD A,lock; LD (LOCKN),A
     b += bytes((0xC3, ENTRY_128K & 0xFF, ENTRY_128K >> 8))     # JP entry_128k
     assert len(b) <= 0xBA
